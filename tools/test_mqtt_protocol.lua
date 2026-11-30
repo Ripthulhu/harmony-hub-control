@@ -10,7 +10,9 @@ package.loaded.system = {
 }
 package.loaded["tasks.codex.localcore"] = {start = function() end,
   command = function(c) calls[#calls+1] = c; return {id="test-"..#calls, state="queued"} end,
-  request = function(path, body) calls[#calls+1] = {path=path, body=body}; return {id="test-"..#calls} end}
+  request = function(path, body) calls[#calls+1] = {path=path, body=body}
+    if path=="/api/v1/ip/devices" then return {devices={{id="ip_1700000000_7",name="Receiver",protocol="denon",host="192.0.2.50",port=23,mac="",hasKey=false,commands={{name="Power Off"},{name="Beep"}}}}} end
+    return {id="test-"..#calls} end}
 local realOpen = io.open
 io.open = function(path) return files[path] and {read=function() return files[path] end, close=function() end} end
 assert(loadfile("payload/mqtt/codexmqtt.lua"))("protocol_test")
@@ -68,17 +70,43 @@ assert(handle(sock,cfg,message("hub/activity/set","TV"),true))
 assert(#calls==2, "duplicate activity names must be rejected")
 assert(handle(sock,cfg,message("hub/activity/set","TV (b)"),true))
 assert(calls[3].body.activityId=="b")
+assert(handle(sock,cfg,message("hub/command",json.encode({deviceId="ip_1700000000_7",command="Power Off",transport="ip"})),true))
+assert(calls[#calls].transport=="ip", "network taps must keep the ip transport")
 local publishDiscovery=up(connection,"publishDiscovery")
+local mergeIp=up(connection,"mergeIp")
+local function hexcode(s) return (tostring(s):gsub(".", function(c) return string.format("%02x", c:byte()) end)) end
 local inventory={devices={{id="12",name="TV",manufacturer="LG",model="C5",commands={{name="VolumeUp"},{name="A+B"},{name="A B"}}}},deviceCount=1,totalCommandCount=3}
+mergeIp(inventory, package.loaded["tasks.codex.localcore"].request("/api/v1/ip/devices"))
+assert(#inventory.devices==2 and inventory.devices[2].transport=="ip", "network devices merge into the poll inventory")
+assert(inventory.deviceCount==1 and inventory.totalCommandCount==3, "IR count sensors stay IR-only")
 local desired=publishDiscovery(sock,cfg,inventory,{},true)
 local count=0
 for topic,raw in pairs(desired) do
   count=count+1; local p=json.decode(raw)
   assert(p.availability_topic=="hub/status")
-  if p.name=="VolumeUp" then assert(p.enabled_by_default and p.device.via_device=="existing-hub") end
+  if p.name=="VolumeUp" then
+    assert(p.enabled_by_default and p.device.via_device=="existing-hub")
+    local press=json.decode(p.payload_press)
+    assert(press.deviceId=="12" and press.command=="VolumeUp" and not press.transport, "IR payloads must not change")
+  end
   if p.name=="A+B" then assert(not p.enabled_by_default) end
+  if p.name=="Beep" then
+    local press=json.decode(p.payload_press)
+    assert(press.deviceId=="ip_1700000000_7" and press.command=="Beep" and press.transport=="ip", "network buttons carry the ip transport")
+    assert(p.device.manufacturer=="Denon" and p.device.model=="192.0.2.50")
+  end
 end
-assert(count==10, "all command IDs must be collision-free")
+assert(count==12, "all command IDs must be collision-free")
+local irTopic="ha/button/existing-hub_device_"..hexcode("12").."_"..hexcode("VolumeUp").."/config"
+assert(desired[irTopic], "IR discovery topics must be unchanged")
+assert(desired["ha/button/existing-hub_device_"..hexcode("ip_1700000000_7").."_"..hexcode("Beep").."/config"], "network devices get their own buttons")
+local degraded=mergeIp({devices={{id="12",name="TV",manufacturer="LG",model="C5",commands={{name="VolumeUp"}}}},deviceCount=1,totalCommandCount=1}, nil)
+assert(#degraded.devices==1 and not degraded.devices[1].transport, "a failing ip request must not touch the IR inventory")
+local survived=false
+for topic in pairs(publishDiscovery(sock,cfg,degraded,{},true)) do
+  if topic==irTopic then survived=true end
+end
+assert(survived, "a failing ip request still publishes IR discovery")
 if arg[1] then
   local f=assert(realOpen(arg[1],"w")); f:write(json.encode(desired)); f:close()
 end
@@ -87,7 +115,7 @@ publishDiscovery(sock,cfg,inventory,desired,false)
 assert(#packets==0, "unchanged discovery must not be republished")
 packets={}
 publishDiscovery(sock,cfg,{devices={}},desired,false)
-assert(#packets==3, "deleted commands must clear their retained discovery")
+assert(#packets==5, "deleted commands must clear their retained discovery")
 local state=up(connection,"statePayload")
 local unknown=json.decode(state(cfg,inventory))
 assert(unknown.activity=="" and unknown.activityId=="", "boot is not evidence of powered-off devices")

@@ -25,7 +25,7 @@ static int local_button_available;
 
 struct local_controller { char id[40], role[16], csrf[65]; };
 static const char *local_files[] = {LOCAL_CONFIG, DEVICE_LIST, FUNCTION_LIST,
-    PROTOCOL_LIST, BT_DEVICE_STORE, ACTIVITY_LIST, MAP_LIST};
+    PROTOCOL_LIST, BT_DEVICE_STORE, ACTIVITY_LIST, MAP_LIST, IP_DEVICE_STORE};
 static int local_validate_config(const cJSON *o);
 
 static int local_random(char *out, size_t bytes) {
@@ -510,6 +510,9 @@ static int local_coordinator(void) {
                 char msg[1024]; int lock = lock_ir(msg, sizeof(msg)), rc = -1;
                 if (lock >= 0) { rc = send_bt_saved_command(lj_str(body, "deviceId"), lj_str(body, "command"), msg, sizeof(msg)); close(lock); }
                 result = cJSON_CreateObject(); cJSON_AddBoolToObject(result, "ok", rc == 0); cJSON_AddStringToObject(result, rc == 0 ? "reply" : "error", msg);
+            } else if (strcmp(kind, "ip") == 0) {
+                char msg[1024]; int rc = send_ip_command(lj_str(body, "deviceId"), lj_str(body, "command"), msg, sizeof(msg));
+                result = cJSON_CreateObject(); cJSON_AddBoolToObject(result, "ok", rc == 0); cJSON_AddStringToObject(result, rc == 0 ? "reply" : "error", msg);
             }
             if (access(path, F_OK) == 0) local_op_state(op, "cancelled", result);
             else local_op_state(op, result && cJSON_IsTrue(lj_get(result, "ok")) ? "completed" : "failed", result);
@@ -627,12 +630,13 @@ static int local_validate_config(const cJSON *o) {
             if (strcmp(lj_str(b, "kind"), "delay") != 0 &&
                 (!safe_label(lj_str(b, "deviceId")) || strlen(lj_str(b, "deviceId")) > 64 ||
                  !safe_label(lj_str(b, "command")) || strlen(lj_str(b, "command")) > 127 ||
-                 (strcmp(lj_str(b, "transport"), "ir") && strcmp(lj_str(b, "transport"), "bluetooth")))) return 0;
+                 (strcmp(lj_str(b, "transport"), "ir") && strcmp(lj_str(b, "transport"), "bluetooth") && strcmp(lj_str(b, "transport"), "ip")))) return 0;
         }
         if (total > 120000) return 0;
     }
     return 1;
 }
+static int local_optional_store(const char *path) { return !strcmp(path, IP_DEVICE_STORE); }
 static void local_configuration_change(int fd, const struct request *r, cJSON *body) {
     int lock = local_lock(), ir_lock = -1, rc = -1; cJSON *config = NULL, *out = cJSON_CreateObject(); char msg[1024] = "", created[64] = "";
     const char *path = r->path;
@@ -661,6 +665,10 @@ static void local_configuration_change(int fd, const struct request *r, cJSON *b
         if (strcmp(lj_str(body, "transport"), "bluetooth") == 0) {
             if (!strcmp(action, "delete")) rc = delete_bt_device(id, msg, sizeof(msg));
             else if (bt_type_allowed(lj_str(body, "type"))) rc = upsert_bt_device(id, lj_str(body, "name"), lj_str(body, "type"), lj_str(body, "bdaddr"), msg, sizeof(msg));
+        } else if (strcmp(lj_str(body, "transport"), "ip") == 0) {
+            if (!strcmp(action, "delete")) rc = delete_ip_device(id, msg, sizeof(msg));
+            else rc = upsert_ip_device(id, lj_str(body, "name"), lj_str(body, "protocol"), lj_str(body, "host"), lj_int(body, "port", 0),
+                lj_str(body, "mac"), lj_str(body, "key"), msg, sizeof(msg), created, sizeof(created));
         } else if (!strcmp(action, "create-profile")) {
             /* One journal covers the device, commands, layout and test record. */
             char *payload = strdup(lj_str(body, "payload"));
@@ -693,7 +701,11 @@ static void local_configuration_change(int fd, const struct request *r, cJSON *b
             cJSON_DeleteItemFromObjectCaseSensitive(lj_get(config, "deviceSetup"), id);
         }
     } else if (strcmp(path, "/api/v1/commands/save") == 0) {
-        if (!strcmp(lj_str(body, "transport"), "bluetooth"))
+        if (!strcmp(lj_str(body, "transport"), "ip")) {
+            if (!strcmp(lj_str(body, "action"), "delete")) rc = delete_ip_command(lj_str(body, "deviceId"), lj_str(body, "name"), msg, sizeof(msg));
+            else if (!strcmp(lj_str(body, "action"), "import")) rc = import_ip_commands(lj_str(body, "deviceId"), lj_get(body, "commands"), msg, sizeof(msg));
+            else rc = upsert_ip_command(lj_str(body, "deviceId"), lj_str(body, "oldName"), lj_str(body, "name"), lj_str(body, "payload"), msg, sizeof(msg));
+        } else if (!strcmp(lj_str(body, "transport"), "bluetooth"))
             rc = upsert_bt_command(lj_str(body, "deviceId"), lj_str(body, "oldName"), lj_str(body, "name"), lj_str(body, "script"), lj_int(body, "delayMs", 35), msg, sizeof(msg));
         else if (!strcmp(lj_str(body, "action"), "delete")) rc = delete_ir_command(lj_str(body, "deviceId"), lj_str(body, "name"), msg, sizeof(msg));
         else if (lj_str(body, "oldName")[0]) rc = update_ir_command(lj_str(body, "deviceId"), lj_str(body, "oldName"), lj_str(body, "name"), lj_str(body, "mode"), lj_str(body, "protocol"), lj_str(body, "nec"), lj_str(body, "keycode"), lj_str(body, "raw"), msg, sizeof(msg));
@@ -709,10 +721,16 @@ static void local_configuration_change(int fd, const struct request *r, cJSON *b
             for (i = 1; i < sizeof(local_files) / sizeof(local_files[0]); i++) {
                 const char *name = strrchr(local_files[i], '/') + 1; cJSON *v = lj_get(resources, name);
                 const char *required[] = {"DevicesWithFeatures", "FunctionMaps", "Protocols"};
-                if (!cJSON_IsObject(v) || (i <= 3 && !cJSON_IsArray(lj_get(v, required[i - 1])))) { rc = -1; break; }
+                if (!cJSON_IsObject(v) && !(local_optional_store(local_files[i]) && !v)) { rc = -1; break; }
+                if (cJSON_IsObject(v) && i <= 3 && !cJSON_IsArray(lj_get(v, required[i - 1]))) { rc = -1; break; }
             }
             if (rc == 0) {
-                for (i = 1; i < sizeof(local_files) / sizeof(local_files[0]); i++) if (lj_write(local_files[i], lj_get(resources, strrchr(local_files[i], '/') + 1)) != 0) { rc = -1; break; }
+                for (i = 1; i < sizeof(local_files) / sizeof(local_files[0]); i++) {
+                    cJSON *v = lj_get(resources, strrchr(local_files[i], '/') + 1);
+                    int blank = local_optional_store(local_files[i]) && !cJSON_IsArray(lj_get(v, "devices"));
+                    int written = blank ? ip_write_empty(local_files[i]) : lj_write(local_files[i], v);
+                    if (written != 0) { rc = -1; break; }
+                }
                 if (rc == 0) { cJSON_Delete(config); config = cJSON_Duplicate(next, 1); cJSON_ReplaceItemInObjectCaseSensitive(config, "revision", cJSON_CreateNumber(lj_int(body, "revision", 0))); request_resource_reload(); }
             }
         }
@@ -745,7 +763,8 @@ static void local_backup(int fd, int sensitive) {
     cJSON_AddNumberToObject(out, "schemaVersion", 1); cJSON_AddStringToObject(out, "kind", sensitive ? "sensitive-hub-backup" : "portable-setup");
     cJSON_AddItemToObject(out, "configuration", config); cJSON_AddItemToObject(out, "resources", resources);
     for (i = 1; i < sizeof(local_files) / sizeof(local_files[0]); i++) {
-        cJSON *o = lj_read(local_files[i], MAX_RESOURCE_FILE);
+        cJSON *o = lj_read(local_files[i], MAX_RESOURCE_FILE), *device;
+        if (!sensitive && !strcmp(local_files[i], IP_DEVICE_STORE)) cJSON_ArrayForEach(device, lj_get(o, "devices")) cJSON_DeleteItemFromObject(device, "key");
         if (o) cJSON_AddItemToObject(resources, strrchr(local_files[i], '/') + 1, o);
         else cJSON_AddItemToObject(resources, strrchr(local_files[i], '/') + 1, cJSON_CreateObject());
     }
@@ -899,7 +918,8 @@ static int local_dispatch(int fd, const struct request *r) {
         !strcmp(r->path, "/api/v1/commands/send") ||
         !strcmp(r->path, "/api/v1/activities/run") ||
         (get && !strcmp(r->path, "/api/v1/activities/state")) ||
-        (get && (!strcmp(r->path, "/api/v1/devices") || !strcmp(r->path, "/api/v1/bluetooth/devices") || !strcmp(r->path, "/api/v1/configuration"))));
+        (get && (!strcmp(r->path, "/api/v1/devices") || !strcmp(r->path, "/api/v1/bluetooth/devices") ||
+            !strcmp(r->path, "/api/v1/ip/devices") || !strcmp(r->path, "/api/v1/configuration"))));
     if (!local_auth(fd, r, &ctl, owner)) return 1;
     if (!get) { body = lj_parse(r->body); if (!cJSON_IsObject(body)) { local_error(fd, "400 Bad Request", "Expected a valid JSON object without duplicate fields."); cJSON_Delete(body); return 1; } }
     if (!strcmp(r->path, "/api/v1/configuration") && get) {
@@ -910,13 +930,18 @@ static int local_dispatch(int fd, const struct request *r) {
         lj_reply(fd, "200 OK", out); cJSON_Delete(out);
     } else if (!strcmp(r->path, "/api/v1/devices") && get) render_inventory_json(fd);
     else if (!strcmp(r->path, "/api/v1/bluetooth/devices") && get) send_bt_devices_download(fd);
+    else if (!strcmp(r->path, "/api/v1/ip/devices") && get) send_ip_devices(fd, !strcmp(ctl.role, "owner"));
     else if (!strcmp(r->path, "/api/v1/controllers")) local_controllers(fd, r, &ctl, body);
     else if (!strncmp(r->path, "/api/v1/operations", 18)) local_operations(fd, r, body, &ctl);
     else if (!strcmp(r->path, "/api/v1/activities/run") && !get) local_activity_run(fd, body, &ctl);
     else if (!strcmp(r->path, "/api/v1/commands/send") && !get) {
-        const char *kind = !strcmp(lj_str(body, "transport"), "bluetooth") ? "bluetooth" : !strcmp(lj_str(body, "mode"), "hold") ? "hold" : "tap";
+        const char *transport = lj_str(body, "transport");
+        const char *kind = !strcmp(transport, "bluetooth") ? "bluetooth" : !strcmp(transport, "ip") ? "ip" : !strcmp(lj_str(body, "mode"), "hold") ? "hold" : "tap";
         int lock = local_lock();
-        if (!safe_label(lj_str(body, "deviceId")) || strlen(lj_str(body, "deviceId")) > 64 || !safe_label(lj_str(body, "command")) || strlen(lj_str(body, "command")) > 127 || r->body_len > 2048)
+        if (!strcmp(kind, "ip") && !strcmp(lj_str(body, "mode"), "hold")) local_error(fd, "400 Bad Request", "IP commands do not support hold.");
+        else if (transport[0] && strcmp(transport, "ir") && strcmp(transport, "bluetooth") && strcmp(transport, "ip"))
+            local_error(fd, "400 Bad Request", "Transport must be ir, bluetooth or ip.");
+        else if (!safe_label(lj_str(body, "deviceId")) || strlen(lj_str(body, "deviceId")) > 64 || !safe_label(lj_str(body, "command")) || strlen(lj_str(body, "command")) > 127 || r->body_len > 2048)
             local_error(fd, "400 Bad Request", "Invalid saved command.");
         else if (lock < 0) local_error(fd, "409 Conflict", "Command queue is busy.");
         else {

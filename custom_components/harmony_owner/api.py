@@ -75,7 +75,17 @@ class HarmonyOwnerApi:
 
     async def snapshot(self) -> dict:
         await self.check_pairing()
-        return {"inventory": await self.request("devices"),
+        inventory = await self.request("devices")
+        try:
+            network = await self.request("ip/devices")
+        except HomeAssistantError:
+            network = {}  # Builds without the route answer 404; older hubs answer 403 for the control role.
+        for device in inventory.get("devices", []):
+            device["transport"] = "ir"
+        for device in network.get("devices", []):
+            device["transport"] = "ip"
+            inventory.setdefault("devices", []).append(device)
+        return {"inventory": inventory,
                 "config": await self.request("configuration"),
                 "activity": await self.request("activities/state")}
 
@@ -102,9 +112,11 @@ class HarmonyOwnerApi:
             # If the connection is gone, the hub's hold lease expires independently.
             pass
 
-    async def send(self, device: str, command: str, hold: float = 0) -> None:
+    async def send(self, device: str, command: str, hold: float = 0, transport: str = "ir") -> None:
+        if transport == "ip" and hold:
+            raise HomeAssistantError("Network devices do not support hold")
         operation = await self.request("commands/send", {
-            "deviceId": device, "command": command, "transport": "ir",
+            "deviceId": device, "command": command, "transport": transport,
             "mode": "hold" if hold else "tap",
         })
         if not hold:

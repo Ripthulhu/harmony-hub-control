@@ -9,6 +9,9 @@ ROOT = Path(__file__).resolve().parents[1] / "payload/www"
 configuration = {"schemaVersion": 1, "revision": 1, "setupMode": "keep", "layouts": {}, "activities": [], "deviceSetup": {}}
 devices = [{"id": "1", "name": "LG C5", "manufacturer": "LG", "model": "C5", "type": "Television",
             "commands": [{"name": name} for name in ["PowerOn", "PowerOff", "VolumeUp", "VolumeDown", "Mute", "Up", "Down", "Left", "Right", "OK"]]}]
+denon_commands = [("Power on", "PWON"), ("Power off", "PWSTANDBY"), ("Volume up", "MVUP"), ("Volume down", "MVDOWN")]
+ip_devices = [{"id": "ip-1", "name": "Denon Receiver", "protocol": "denon", "host": "192.168.1.50", "port": 23, "mac": "", "hasKey": False,
+              "commands": [{"name": name, "payload": payload} for name, payload in denon_commands]}]
 
 
 class Preview(BaseHTTPRequestHandler):
@@ -24,7 +27,8 @@ class Preview(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         responses = {"/api/v1/session": {"role": "owner", "id": "fixture", "csrf": "fixture"},
                      "/api/v1/configuration": configuration, "/api/v1/devices": {"devices": devices},
-                     "/api/v1/bluetooth/devices": {"devices": []}, "/api/v1/operations": {"state": "completed"}}
+                     "/api/v1/bluetooth/devices": {"devices": []}, "/api/v1/ip/devices": {"devices": ip_devices},
+                     "/api/v1/operations": {"state": "completed"}}
         if path in responses:
             return self.reply(responses[path])
         name = "index.html" if path == "/" else path[1:]

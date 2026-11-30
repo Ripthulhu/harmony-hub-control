@@ -4,10 +4,10 @@ import vm from 'node:vm';
 const source=fs.readFileSync(new URL('../payload/www/app.js',import.meta.url),'utf8');
 new vm.Script(source);
 const code=source.slice(source.indexOf('async function tap('),source.indexOf('function drawer()'));
-function setup({delayQueue=false}={}){
+function setup({delayQueue=false,device={id:'tv',transport:'ir'},command='VolumeUp'}={}){
   let now=0, sequence=0, failRenew=false, queue, finish;
-  const timers=new Map(), calls=[], handlers={}, globals={}, state={online:true,hold:null,devices:[{id:'tv',transport:'ir'}]};
-  const button={dataset:{device:'tv',command:'VolumeUp'},classList:{add(){},remove(){}},setAttribute(){},setPointerCapture(){},
+  const timers=new Map(), calls=[], handlers={}, globals={}, state={online:true,hold:null,devices:[device]};
+  const button={dataset:{device:device.id,command},classList:{add(){},remove(){}},setAttribute(){},setPointerCapture(){},
     getBoundingClientRect:()=>({left:0,top:0,right:60,bottom:60}),addEventListener:(name,fn)=>handlers[name]=fn};
   const schedule=(fn,ms,repeat=false)=>{timers.set(++sequence,{fn,at:now+ms,ms,repeat});return sequence;};
   const surface={hidden:false,addEventListener:(name,fn)=>globals[name]=fn};
@@ -156,3 +156,111 @@ for(const failRefresh of [false,true]){
   assert.ok(!saveCalls.some(c=>c.path==='commands/send'),'saving never transmits');
 }
 console.log('Single-save setup, double-submit suppression and refresh-failure handling passed');
+
+const inventory=vm.createContext({state:{devices:[]},api:async path=>({
+  'devices':{devices:[{id:'tv',commands:[{name:'VolumeUp'}]}]},
+  'bluetooth/devices':{devices:[{id:'kb',commands:[]}]},
+  'ip/devices':{devices:[{id:'amp',name:'Denon Receiver',protocol:'denon',host:'192.168.1.50',port:23,mac:'',hasKey:false,commands:[{name:'Power on',payload:'PWON'}]}]}
+}[path])});
+vm.runInContext(source.slice(source.indexOf('async function loadDevices()'),source.indexOf('function show(')),inventory);
+await vm.runInContext('loadDevices()',inventory);
+assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(state.devices.map(d=>[d.id,d.transport]))',inventory)),[['tv','ir'],['kb','bluetooth'],['amp','ip']]);
+assert.equal(vm.runInContext("state.devices.find(d=>d.id==='amp').commands[0].payload",inventory),'PWON');
+
+vm.runInContext(source.slice(source.indexOf('const ipProtocols ='),source.indexOf('function renderDevices()')),remote);
+vm.runInContext("state.devices=[{id:'amp',transport:'ip',name:'Denon Receiver',protocol:'denon',host:'192.168.1.50',commands:ipStarters.denon.map(([name])=>({name}))}];state.config={activities:[],layouts:{}}",remote);
+const starterLayout=JSON.parse(vm.runInContext('JSON.stringify(defaultLayout(activeDevice().commands))',remote));
+for(const [slot,name] of [['poweron','Power on'],['poweroff','Power off'],['volumeup','Volume up'],['volumedown','Volume down'],['mute','Mute']])
+  assert.equal(starterLayout.find(b=>b.slot===slot)?.command,name,'denon starters must fill the '+slot+' button');
+assert.equal(starterLayout.some(b=>b.slot==='input'),false,'an input choice must not claim the Input button');
+assert.match(vm.runInContext('remoteButton("poweron",activeDevice())',remote),/data-command="Power on" data-device="amp"/);
+vm.runInContext("state.devices[0].commands=ipStarters.roku.map(([name])=>({name}))",remote);
+const rokuLayout=JSON.parse(vm.runInContext('JSON.stringify(defaultLayout(activeDevice().commands))',remote));
+for(const [slot,name] of [['up','Up'],['down','Down'],['left','Left'],['right','Right'],['ok','Select'],['back','Back'],['home','Home'],['play','Play'],['rewind','Rewind'],['forward','Fast forward'],['volumeup','Volume up'],['mute','Mute'],['poweron','Power on'],['poweroff','Power off']])
+  assert.equal(rokuLayout.find(b=>b.slot===slot)?.command,name,'roku starters must fill the '+slot+' button');
+vm.runInContext("state.devices[0].commands=ipStarters.bravia.map(([name])=>({name}))",remote);
+const braviaLayout=JSON.parse(vm.runInContext('JSON.stringify(defaultLayout(activeDevice().commands))',remote));
+for(const [slot,name] of [['power','Power'],['ok','OK'],['input','Input'],['channelup','Channel up'],['channeldown','Channel down'],['pause','Pause'],['stop','Stop']])
+  assert.equal(braviaLayout.find(b=>b.slot===slot)?.command,name,'bravia starters must fill the '+slot+' button');
+for(const protocol of Object.keys(vm.runInContext('ipStarters',remote))){
+  const names=vm.runInContext(`ipStarters['${protocol}'].map(([name])=>name)`,remote);
+  assert.equal(new Set(names).size,names.length,protocol+' starters need unique names');
+}
+assert.deepEqual(JSON.parse(vm.runInContext('JSON.stringify(ipStarters.wol)',remote)),[['Wake','wake']]);
+assert.equal(vm.runInContext(`deviceSubtitle({transport:'ip',protocol:'denon',host:'192.168.1.50'})`,remote),'Network - Denon / Marantz receiver - 192.168.1.50');
+assert.equal(vm.runInContext(`deviceSubtitle({transport:'ir',name:'LG C5',manufacturer:'LG',model:'C5'})`,remote),'');
+console.log('IP inventory, starter remote buttons and device list subtitle passed');
+
+const ipFieldsContext=vm.createContext({escape:value=>String(value),icon:()=>'',owner:()=>true,
+  field:(label,name,value='',type='text',extra='')=>`<input id="${name}" type="${type}" value="${String(value)}" ${extra}>`});
+vm.runInContext(source.slice(source.indexOf('const ipProtocols ='),source.indexOf('function renderDevices()')),ipFieldsContext);
+vm.runInContext(source.slice(source.indexOf('function ipCommandTools('),source.indexOf('function renderDeviceEditor(')),ipFieldsContext);
+assert.match(vm.runInContext(`ipCommandTools({protocol:'denon'})`,ipFieldsContext),/data-action="ip-starters"/);
+assert.doesNotMatch(vm.runInContext(`ipCommandTools({protocol:'tcp'})`,ipFieldsContext),/data-action="ip-starters"/);
+const ipRows=vm.runInContext(`ipCommandRows({id:'amp',protocol:'denon',host:'192.168.1.50',commands:[{name:'Power on',payload:'PWON'}]})`,ipFieldsContext);
+assert.match(ipRows,/data-device="amp" data-command="Power on"/);assert.match(ipRows,/>PWON</);assert.match(ipRows,/data-action="delete-ip-command" data-name="Power on"/);
+ipFieldsContext.owner=()=>false;
+assert.doesNotMatch(vm.runInContext(`ipCommandRows({id:'amp',protocol:'denon',host:'192.168.1.50',commands:[{name:'Power on',payload:'PWON'}]})`,ipFieldsContext),/data-action="delete-ip-command"|data-action="edit-ip-command"/);
+const guestRows=vm.runInContext(`ipCommandRows({id:'amp',protocol:'denon',host:'192.168.1.50',commands:[{name:'Power on'}]})`,ipFieldsContext);
+assert.match(guestRows,/>Power on</,'a payload-less command row still shows its name');
+assert.ok(!guestRows.includes('profile-source'),'a payload-less command row shows no payload node');
+assert.doesNotMatch(vm.runInContext(`ipCommandTools({protocol:'denon'})`,ipFieldsContext),/data-action="ip-command"/,'the control role gets no command tools');
+const ipInputs=Object.fromEntries(['ip-protocol','ip-connection-choice','ip-hint','ip-connection','ip-mac-row','ip-mac','ip-key-row','ip-host','ip-port'].map(id=>[id,{}]));
+ipFieldsContext.$=id=>ipInputs[id];
+for(const [protocol,port] of [['denon','23'],['onkyo','60128'],['roku','8060'],['bravia','80'],['wol','9'],['http','80'],['tcp',''],['udp','']]){
+  ipInputs['ip-protocol'].value=protocol;ipInputs['ip-connection-choice'].value='23';ipInputs['ip-port'].value='';
+  vm.runInContext('updateIpFields()',ipFieldsContext);
+  assert.equal(ipInputs['ip-port'].value,port,protocol+' needs the hub default port');
+  assert.equal(ipInputs['ip-host'].required,protocol!=='wol',protocol+' host requirement');
+  assert.equal(ipInputs['ip-mac'].required,protocol==='wol',protocol+' MAC requirement');
+  assert.equal(ipInputs['ip-mac-row'].hidden,protocol!=='wol');assert.equal(ipInputs['ip-key-row'].hidden,protocol!=='bravia');
+  assert.equal(ipInputs['ip-connection'].hidden,protocol!=='denon');
+  assert.ok(ipInputs['ip-hint'].textContent.length,protocol+' needs a hint');
+}
+ipInputs['ip-protocol'].value='denon';ipInputs['ip-connection-choice'].value='8080';ipInputs['ip-port'].value='';
+vm.runInContext('updateIpFields()',ipFieldsContext);assert.equal(ipInputs['ip-port'].value,'8080','the denon connection choice sets the port');
+ipInputs['ip-port'].value='9000';vm.runInContext('updateIpFields(true)',ipFieldsContext);assert.equal(ipInputs['ip-port'].value,'9000','editing keeps the saved port');
+vm.runInContext('bindIpFields()',ipFieldsContext);
+assert.equal(typeof ipInputs['ip-protocol'].onchange,'function','the protocol select must be wired on the add form and the edit form');
+assert.equal(typeof ipInputs['ip-connection-choice'].onchange,'function','the denon connection select must be wired');
+for(const [protocol,port] of [['wol','9'],['bravia','80'],['roku','8060']]){
+  ipInputs['ip-protocol'].value=protocol;ipInputs['ip-port'].value='23';ipInputs['ip-hint'].textContent='';
+  ipInputs['ip-protocol'].onchange();
+  assert.equal(ipInputs['ip-port'].value,port,protocol+' needs the default port after a protocol change');
+  assert.equal(ipInputs['ip-mac-row'].hidden,protocol!=='wol',protocol+' needs the MAC row');
+  assert.equal(ipInputs['ip-key-row'].hidden,protocol!=='bravia',protocol+' needs the key row');
+  assert.ok(ipInputs['ip-hint'].textContent.length,protocol+' needs a hint after a protocol change');
+}
+for(const id of ['device-name','ip-host','ip-mac','ip-key'])ipInputs[id]={value:'  '};
+ipInputs['device-name'].value='  Denon Receiver  ';ipInputs['ip-protocol'].value='denon';ipInputs['ip-host'].value='  192.168.1.50  ';ipInputs['ip-port'].value='23';ipInputs['ip-mac'].value='  AA:BB:CC:DD:EE:FF  ';ipInputs['ip-key'].value='';
+const createBody=JSON.parse(vm.runInContext('JSON.stringify(ipDeviceBody())',ipFieldsContext));
+assert.deepEqual({action:createBody.action,deviceId:createBody.deviceId,transport:createBody.transport,name:createBody.name,host:createBody.host,mac:createBody.mac},{action:'create',deviceId:'',transport:'ip',name:'Denon Receiver',host:'192.168.1.50',mac:'AA:BB:CC:DD:EE:FF'});
+assert.equal(createBody.port,23,'the port is sent as a number');assert.equal(typeof createBody.port,'number');
+ipInputs['ip-key'].value='';const updateBody=JSON.parse(vm.runInContext(`JSON.stringify(ipDeviceBody({id:'amp'}))`,ipFieldsContext));
+assert.equal(updateBody.action,'update');assert.equal(updateBody.deviceId,'amp');
+assert.equal(updateBody.key,'','a blank key is sent as blank so the hub keeps the saved key');
+for(const body of [{oldName:'Power on',name:'Power',payload:'PWON'},{action:'import',commands:[{name:'Power on',payload:'PWON'}]},{action:'delete',name:'Power on'}])
+  assert.deepEqual(JSON.parse(vm.runInContext(`JSON.stringify(ipCommandsBody({id:'amp'},${JSON.stringify(body)}))`,ipFieldsContext)),{transport:'ip',deviceId:'amp',...body});
+assert.match(vm.runInContext(`ipFields({protocol:'bravia',host:'192.168.1.20',port:80,mac:''})`,ipFieldsContext),/id="ip-host" type="text" value="192\.168\.1\.20"/);
+assert.match(vm.runInContext(`ipFields({protocol:'wol',host:'255.255.255.255',port:9,mac:'AA:BB:CC:DD:EE:FF'})`,ipFieldsContext),/id="ip-host" type="text" value=""/,'a broadcast host shows as a blank field so the hint stays true');
+let ipCommandHtml='';
+ipFieldsContext.state={editor:{id:'amp',protocol:'roku',host:'10.0.0.5',commands:[{name:'Home Page',payload:'keypress/Home Page'}]}};
+ipFieldsContext.mount=html=>{ipCommandHtml=html;};
+ipFieldsContext.$=id=>({'ip-command-name':{value:'Home Page'},'ip-command-payload':{value:'keypress'}})[id]||{};
+vm.runInContext(source.slice(source.indexOf('function renderIpCommand('),source.indexOf('function renderIpStarters()')),ipFieldsContext);
+vm.runInContext("renderIpCommand('Home Page')",ipFieldsContext);
+assert.match(ipCommandHtml,/id="ip-command-payload"[^>]*pattern="\[\^ \]\*"/,'a Roku payload rejects spaces in the form');
+assert.match(ipCommandHtml,/id="ip-command-name"[^>]*pattern='\[\^"\\\\\]\*'/,'a command name rejects quotes and backslashes in the form');
+console.log('IP protocol fields, bound protocol changes, request bodies and owner-only command rows passed');
+
+for(const press of ['short','long']){
+  const ip=setup({device:{id:'amp',transport:'ip'},command:'Power on'});
+  ip.event('pointerdown');if(press==='long')await ip.advance(1600);
+  ip.event('pointerup');ip.event('click');await ip.flush();await ip.finish();
+  const sent=ip.calls.filter(c=>c.path==='commands/send');
+  assert.equal(sent.length,1,press+' press sends once');
+  assert.deepEqual({transport:sent[0].transport,mode:sent[0].mode,deviceId:sent[0].deviceId,command:sent[0].command},{transport:'ip',mode:'tap',deviceId:'amp',command:'Power on'});
+  assert.equal(ip.calls.some(c=>c.mode==='hold'),false,'ip controls must never start a hold');
+  assert.equal(ip.state.hold,null);assert.equal(ip.timers.size,0);
+}
+console.log('IP device: loads from ip/devices, starter names fill remote buttons, taps send transport ip and holds never start');
