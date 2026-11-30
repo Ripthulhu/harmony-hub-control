@@ -17,6 +17,7 @@ package.loaded.system={safeCall=pcall,sleep=function(ms) socket.sleep(ms/1000) e
   getNetworkAttribute=function() return "192.0.2.1" end,getFirmwareVersion=function() return "test" end,getHostName=function() return "Test hub" end}
 package.loaded["tasks.codex.localcore"]={start=function() end,
   request=function(p)
+    if p=="/api/v1/ip/devices" then return {devices={}} end
     assert(p=="/api/v1/devices")
     local f=assert(open(root.."/inventory.json")); local v=json.decode(f:read("*a")); f:close(); return v
   end,

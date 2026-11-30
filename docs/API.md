@@ -37,7 +37,8 @@ address and port; DNS aliases and cross-origin requests are rejected.
 | devices | GET/POST | Inventory; owner create/update/delete |
 | bluetooth/devices | GET | Saved Bluetooth profiles |
 | bluetooth/pair | POST | Owner pairing/status actions |
-| commands/send | POST | Enqueue a saved IR tap/hold or Bluetooth key |
+| ip/devices | GET | Saved network devices; command payloads for owners |
+| commands/send | POST | Enqueue a saved tap/hold; `transport` is `ir`, `bluetooth` or `ip`, empty means `ir` |
 | commands/save, commands/import | POST | Owner command editing/import |
 | commands/learn | POST | Owner IR capture |
 | activities/run | POST | Enqueue local activity or estimated-state repair |
@@ -69,6 +70,30 @@ hold stops after 30 seconds. Only its controller or the owner can cancel it.
 Browser, activity and MQTT requests share one serialized command coordinator.
 Activities may queue child operations; cancelling or revoking their controller
 also stops the sequence. Bluetooth long holds are not advertised.
+
+## Network Devices
+
+Saved network devices speak `denon`, `onkyo`, `roku`, `bravia`, `wol`, `http`,
+`tcp` or `udp` on the local network. `GET ip/devices` returns
+`{devices:[{id,name,protocol,host,port,mac,hasKey,commands:[...]}]}`. IDs
+start with `ip_`. Command payloads appear only for owners.
+
+`POST devices` with `transport:"ip"` adds or updates a device with `name`,
+`protocol`, `host` and optional `port`, `mac` and `key`, or removes one with
+`action:"delete"`. Hosts must be private IPv4 addresses; the Wake-on-LAN
+broadcast is the exception.
+
+`POST commands/save` with `transport:"ip"` saves a `name` and `payload` pair,
+renames it with `oldName`, removes it with `action:"delete"`, or merges a
+`commands` array of `{name,payload}` objects with `action:"import"`; imported
+names that already exist keep their saved payload. Roku payloads cannot
+contain spaces. Hue bridges on current firmware need HTTPS and are not
+supported.
+
+`POST commands/send` with `transport:"ip"` sends one tap. Holds are not
+supported for network devices: `mode:"hold"` returns 400. The hub stores at
+most 16 network devices with up to 64 commands each, payloads up to 512 bytes
+and keys up to 128 bytes.
 
 ## Configuration And Backups
 

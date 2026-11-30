@@ -90,6 +90,23 @@ expose either service to the internet.
 The owner-only `/api/v1/integrations/mqtt` response includes the latest connection
 status and error when the Lua bridge has started. It never returns the broker password.
 
+## Network Devices
+
+Saved network devices (Denon/Marantz and Onkyo/Integra/Pioneer receivers, Roku,
+Sony Bravia, Wake-on-LAN and plain HTTP/TCP/UDP) appear beside IR devices in
+the remote's `devices` attribute and in MQTT discovery, so taps work the same
+way. Network commands are taps only: `hold_secs` on a network device raises an
+error before any command in the call is sent, and the hub rejects
+`mode:"hold"` for them. The `device_count` attribute still counts IR devices
+only. If a network device shares a name with an IR device, address it by the
+id shown in the remote `devices` attribute.
+
+MQTT tap payload for a network device:
+
+```json
+{"deviceId":"ip_1764460000_1234","command":"Power Off","transport":"ip"}
+```
+
 ## Verification
 
 Disposable tests cover Home Assistant 2026.9.4, a simulated HTTP hub, Lua 5.1

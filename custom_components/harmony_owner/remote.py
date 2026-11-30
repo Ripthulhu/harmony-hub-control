@@ -47,14 +47,14 @@ class HarmonyOwnerRemote(CoordinatorEntity, RemoteEntity):
     def extra_state_attributes(self):
         inventory = self.coordinator.data["inventory"]
         return {"state_estimated": True, "device_count": inventory.get("deviceCount", 0),
-                "devices": [{**{k: d.get(k) for k in ("id", "name", "manufacturer", "model")},
+                "devices": [{**{k: d.get(k) for k in ("id", "name", "manufacturer", "model", "transport")},
                              "commands": [c["name"] for c in d.get("commands", [])]}
                             for d in inventory.get("devices", [])]}
 
     def resolve(self, command, device):
         if not device and ":" in command:
             device, command = command.split(":", 1)
-        matches = [(d["id"], command) for d in self.coordinator.data["inventory"].get("devices", [])
+        matches = [(d["id"], command, d.get("transport", "ir")) for d in self.coordinator.data["inventory"].get("devices", [])
                    if (not device or str(d["id"]) == str(device) or d["name"] == device)
                    and any(c["name"] == command for c in d.get("commands", []))]
         if len(matches) != 1:
@@ -70,13 +70,15 @@ class HarmonyOwnerRemote(CoordinatorEntity, RemoteEntity):
         if not math.isfinite(delay) or not math.isfinite(hold) or not 0 <= delay <= 10 or not 0 <= hold <= 10:
             raise HomeAssistantError("Hold and delay must be between 0 and 10 seconds")
         resolved = [self.resolve(str(c), kwargs.get("device") or kwargs.get("device_id")) for c in commands]
+        if hold and any(t == "ip" for _, _, t in resolved):
+            raise HomeAssistantError("Network devices do not support hold")
         async with self.coordinator.api.lock:
             first = True
             for _ in range(repeats):
-                for device, name in resolved:
+                for device, name, transport in resolved:
                     if not first:
                         await asyncio.sleep(delay)
-                    await self.coordinator.api.send(str(device), name, hold)
+                    await self.coordinator.api.send(str(device), name, hold, transport)
                     first = False
 
     async def async_turn_on(self, **kwargs):

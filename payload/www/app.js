@@ -116,7 +116,7 @@ function beginHold(button,pointerId=null) {
   button.classList.add('is-held');button.setAttribute('aria-pressed','true');
   hold.timer=setTimeout(async()=>{
     const device=state.devices.find(d=>d.id===button.dataset.device);
-    if(device.transport==='bluetooth'){stopHold(true);return;}
+    if(device.transport==='bluetooth'||device.transport==='ip'){stopHold(true);return;}
     hold.started=true;
     try {
       const queued=await api('commands/send',{deviceId:device.id,command:button.dataset.command,transport:'ir',mode:'hold'});hold.id=queued.id;
@@ -154,8 +154,31 @@ function drawer() {
 }
 $('close-drawer').addEventListener('click',()=>{stopHold(false);$('drawer').close();});
 $('drawer').addEventListener('close',()=>stopHold(false));
+const ipProtocols = {
+  denon:{label:'Denon / Marantz receiver',port:23,hint:'Turn on Network Control (Setup > Network) so the receiver listens while in standby. Use HTTP if Home Assistant already holds the telnet connection. Wait about 1 second after Power on before the next command.',payload:'Send the command exactly as the receiver manual writes it, for example PWON. The hub adds the line ending.'},
+  onkyo:{label:'Onkyo / Integra / Pioneer receiver',port:60128,hint:'Turn on Network Standby on the receiver.',payload:'Send the command exactly as the receiver manual writes it, for example PWR01.'},
+  roku:{label:'Roku',port:8060,hint:'On the Roku, set Settings > System > Advanced system settings > Control by mobile apps to Enabled. Power on works only on some Roku TVs.',payload:'Path after the port, for example keypress/Home. No spaces.'},
+  bravia:{label:'Sony Bravia TV',port:80,hint:'On the TV, turn on IP control with a Pre-Shared Key and enter it here. Turn on Remote start to wake it.',payload:'IRCC code, for example AAAAAQAAAAEAAAAVAw==.'},
+  wol:{label:'Wake-on-LAN',port:9,hint:'Leave the IP address blank to broadcast. Most TVs only wake over wired Ethernet.',payload:'The hub ignores this text. Keep wake.'},
+  http:{label:'HTTP request',port:80,hint:'First line: METHOD /path (GET, POST or PUT). Optional body on the next lines. Plain HTTP only.'},
+  tcp:{label:'TCP message',hint:'Use \\r, \\n, \\t or \\xNN for special bytes.'},
+  udp:{label:'UDP message',hint:'Use \\r, \\n, \\t or \\xNN for special bytes.'}
+};
+const ipStarters = {
+  denon:[['Power on','PWON'],['Power off','PWSTANDBY'],['Volume up','MVUP'],['Volume down','MVDOWN'],['Mute','MUON'],['Mute off','MUOFF'],['Input CD','SICD'],['Input Blu-ray','SIBD'],['Input DVD','SIDVD'],['Input Game','SIGAME'],['Input Media Player','SIMPLAY'],['Input TV Audio','SITV'],['Input Cable/Sat','SISAT/CBL'],['Input HEOS Music','SINET'],['Input Bluetooth','SIBT'],['Input Tuner','SITUNER'],['Input AUX1','SIAUX1'],['Input Phono','SIPHONO']],
+  onkyo:[['Power on','PWR01'],['Power off','PWR00'],['Volume up','MVLUP'],['Volume down','MVLDOWN'],['Mute','AMTTG'],['Input Cable/Sat','SLI01'],['Input Game','SLI02'],['Input AUX','SLI03'],['Input PC','SLI05'],['Input Blu-ray/DVD','SLI10'],['Input Streaming box','SLI11'],['Input TV','SLI12'],['Input Phono','SLI22'],['Input CD','SLI23'],['Input Tuner','SLI26'],['Input Network','SLI2B'],['Input Bluetooth','SLI2E']],
+  roku:[['Home','keypress/Home'],['Back','keypress/Back'],['Up','keypress/Up'],['Down','keypress/Down'],['Left','keypress/Left'],['Right','keypress/Right'],['Select','keypress/Select'],['Play','keypress/Play'],['Rewind','keypress/Rev'],['Fast forward','keypress/Fwd'],['Replay','keypress/InstantReplay'],['Info','keypress/Info'],['Search','keypress/Search'],['Volume up','keypress/VolumeUp'],['Volume down','keypress/VolumeDown'],['Mute','keypress/VolumeMute'],['Power off','keypress/PowerOff'],['Power on','keypress/PowerOn'],['Input HDMI 1','keypress/InputHDMI1'],['Input HDMI 2','keypress/InputHDMI2'],['Input HDMI 3','keypress/InputHDMI3'],['Input HDMI 4','keypress/InputHDMI4']],
+  bravia:[['Power','AAAAAQAAAAEAAAAVAw=='],['Power on','AAAAAQAAAAEAAAAuAw=='],['Power off','AAAAAQAAAAEAAAAvAw=='],['Volume up','AAAAAQAAAAEAAAASAw=='],['Volume down','AAAAAQAAAAEAAAATAw=='],['Mute','AAAAAQAAAAEAAAAUAw=='],['Channel up','AAAAAQAAAAEAAAAQAw=='],['Channel down','AAAAAQAAAAEAAAARAw=='],['Home','AAAAAQAAAAEAAABgAw=='],['Up','AAAAAQAAAAEAAAB0Aw=='],['Down','AAAAAQAAAAEAAAB1Aw=='],['Left','AAAAAQAAAAEAAAA0Aw=='],['Right','AAAAAQAAAAEAAAAzAw=='],['OK','AAAAAQAAAAEAAABlAw=='],['Back','AAAAAgAAAJcAAAAjAw=='],['Input','AAAAAQAAAAEAAAAlAw=='],['Play','AAAAAgAAAJcAAAAaAw=='],['Pause','AAAAAgAAAJcAAAAZAw=='],['Stop','AAAAAgAAAJcAAAAYAw==']],
+  wol:[['Wake','wake']]
+};
+const ipProtocolLabel = protocol => ipProtocols[protocol]?.label || protocol;
+function ipProtocolOptions(selected) {return Object.entries(ipProtocols).map(([value,meta])=>`<option value="${value}" ${value===selected?'selected':''}>${escape(meta.label)}</option>`).join('');}
+function deviceSubtitle(device) {
+  if(device.transport==='ip')return `Network - ${ipProtocolLabel(device.protocol)} - ${device.host}`;
+  return device.name===`${device.manufacturer} ${device.model}`?'':`${device.manufacturer||'Bluetooth'} ${device.model||device.type||''}`;
+}
 function renderDevices() {
-  mount(`<div class="toolbar">${owner()?'<button data-action="add-device" class="primary">'+icon('Plus')+' Add device</button>':''}</div><div class="list">${state.devices.map(d=>`<div class="list-row"><div class="text"><strong>${escape(d.name)}</strong>${d.name===`${d.manufacturer} ${d.model}`?'':`<small>${escape(d.manufacturer||'Bluetooth')} ${escape(d.model||d.type||'')}</small>`}<small>${d.commands.length} commands${d.transport==='ir'?' - '+escape(deviceTestStatus(d)):''}</small></div><div class="row-actions"><button data-action="open-device" data-id="${escape(d.id)}" title="Open ${escape(d.name)} remote">${icon('Radio')}</button>${owner()?'<button data-action="edit-device" data-id="'+escape(d.id)+'" title="Edit '+escape(d.name)+'">'+icon('SlidersHorizontal')+'</button>':''}</div></div>`).join('')||'<p>No saved devices.</p>'}</div>`);
+  mount(`<div class="toolbar">${owner()?'<button data-action="add-device" class="primary">'+icon('Plus')+' Add device</button>':''}</div><div class="list">${state.devices.map(d=>{const subtitle=deviceSubtitle(d);return `<div class="list-row"><div class="text"><strong>${escape(d.name)}</strong>${subtitle?`<small>${escape(subtitle)}</small>`:''}<small>${d.commands.length} commands${d.transport==='ir'?' - '+escape(deviceTestStatus(d)):''}</small></div><div class="row-actions"><button data-action="open-device" data-id="${escape(d.id)}" title="Open ${escape(d.name)} remote">${icon('Radio')}</button>${owner()?'<button data-action="edit-device" data-id="'+escape(d.id)+'" title="Edit '+escape(d.name)+'">'+icon('SlidersHorizontal')+'</button>':''}</div></div>`}).join('')||'<p>No saved devices.</p>'}</div>`);
 }
 function deviceTestStatus(device) {
   if(!device.commands.length)return 'No commands yet';
@@ -164,23 +187,65 @@ function deviceTestStatus(device) {
 }
 async function mutate(path,body) {const result=await api(path,{...body,revision:state.config.revision});state.config=await api('configuration');return result;}
 async function saveConfig(configuration) {await mutate('configuration',{configuration});}
+function ipCommandTools(device) {return owner()?'<button data-action="ip-command">Add command</button>'+(ipStarters[device.protocol]?'<button data-action="ip-starters">Add starter commands</button>':''):'';}
+function ipCommandRows(device) {
+  return device.commands.map(c=>`<div class="list-row"><div class="text"><strong>${escape(c.name)}</strong>${c.payload?`<small class="profile-source">${escape(c.payload.replace(/\s+/g,' '))}</small>`:''}</div><div class="row-actions"><button data-device="${escape(device.id)}" data-command="${escape(c.name)}" title="Send ${escape(c.name)}">${icon('Play')}</button>${owner()?'<button data-action="edit-ip-command" data-name="'+escape(c.name)+'" title="Edit '+escape(c.name)+'">'+icon('SlidersHorizontal')+'</button><button data-action="delete-ip-command" data-name="'+escape(c.name)+'" class="danger" title="Delete '+escape(c.name)+'">'+icon('Minus')+'</button>':''}</div></div>`).join('');
+}
+function ipFields(device) {
+  const broadcast=device?.protocol==='wol'&&device.host==='255.255.255.255';
+  return `<label for="ip-protocol">Protocol</label><select id="ip-protocol">${ipProtocolOptions(device?.protocol||'denon')}</select><p id="ip-hint"></p>
+    <div id="ip-connection" hidden><label for="ip-connection-choice">Connection</label><select id="ip-connection-choice"><option value="23">Telnet (port 23)</option><option value="8080">HTTP (port 8080)</option></select></div>
+    <div class="fields"><div>${field('IP address','ip-host',broadcast?'':device?.host||'','text','maxlength="45" autocomplete="off"')}</div><div>${field('Port','ip-port',device?.port||'','number','min="1" max="65535" step="1"')}</div></div>
+    <div id="ip-mac-row" hidden>${field('MAC address','ip-mac',device?.mac||'','text','maxlength="17" pattern="[0-9A-Fa-f:]{17}" autocomplete="off"')}</div>
+    <div id="ip-key-row" hidden>${field('Pre-Shared Key','ip-key','','password','maxlength="128" autocomplete="off"')}</div>`;
+}
+function updateIpFields(keepPort=false) {
+  const meta=ipProtocols[$('ip-protocol').value]||{},broadcast=$('ip-protocol').value==='wol';
+  $('ip-hint').textContent=meta.hint||'';
+  $('ip-connection').hidden=$('ip-protocol').value!=='denon';
+  $('ip-mac-row').hidden=!broadcast;$('ip-mac').required=broadcast;
+  $('ip-key-row').hidden=$('ip-protocol').value!=='bravia';
+  $('ip-host').required=!broadcast;$('ip-port').required=true;
+  if(!keepPort)$('ip-port').value=$('ip-protocol').value==='denon'?$('ip-connection-choice').value:String(meta.port||'');
+}
+function bindIpFields() {
+  if(!$('ip-protocol'))return;
+  $('ip-protocol').onchange=()=>updateIpFields();$('ip-connection-choice').onchange=()=>updateIpFields();
+}
+function ipDeviceBody(device) {return {action:device?'update':'create',deviceId:device?.id||'',transport:'ip',name:$('device-name').value.trim(),protocol:$('ip-protocol').value,host:$('ip-host').value.trim(),port:Number($('ip-port').value),mac:$('ip-mac').value.trim(),key:$('ip-key').value};}
+function ipCommandsBody(device,body) {return {transport:'ip',deviceId:device.id,...body};}
 function renderDeviceEditor(device=null) {
   state.editor=device;
+  const commands=device?`<section class="section"><h2>Commands</h2><div class="toolbar">${device.transport==='bluetooth'?'<button data-action="bt-command">Add key command</button>':device.transport==='ip'?ipCommandTools(device):'<button data-action="import-profile">Import profile</button><button data-action="learn">Learn a command</button><button data-action="search-profile">Find profile</button>'}<button data-action="layout">Assign buttons</button></div><div class="list">${device.transport==='ip'?ipCommandRows(device):device.commands.map(c=>'<div class="list-row"><span>'+escape(c.name)+'</span><button data-device="'+escape(device.id)+'" data-command="'+escape(c.name)+'" title="Send '+escape(c.name)+'">'+icon('Play')+'</button></div>').join('')}</div></section>`:'';
   mount(`<div class="editor">${device?'':setupProgress(0)}<h2>${device?'Edit device':'Add device'}</h2><form id="device-form">${field('Name','device-name',device?.name||'','text','required maxlength="100"')}
-    ${!device?'<label for="transport">Control type</label><select id="transport"><option value="ir">Infrared</option><option value="bluetooth">Bluetooth keyboard / supported HID profile</option></select>':''}
-    <div id="ir-fields" ${device?.transport==='bluetooth'?'hidden':''}><div class="fields"><div>${field('Brand','manufacturer',device?.manufacturer||'','text','required')}</div><div>${field('Model','model',device?.model||'','text','required')}</div></div><label for="device-type">Device type</label><select id="device-type">${deviceTypeOptions(device?.type||'Television')}</select></div>
+    ${!device?'<label for="transport">Control type</label><select id="transport"><option value="ir">Infrared</option><option value="bluetooth">Bluetooth keyboard / supported HID profile</option><option value="ip">Network (IP)</option></select>':''}
+    <div id="ir-fields" ${device&&device.transport!=='ir'?'hidden':''}><div class="fields"><div>${field('Brand','manufacturer',device?.manufacturer||'','text','required')}</div><div>${field('Model','model',device?.model||'','text','required')}</div></div><label for="device-type">Device type</label><select id="device-type">${deviceTypeOptions(device?.type||'Television')}</select></div>
     <div id="bt-fields" ${device?.transport!=='bluetooth'?'hidden':''}><label for="bt-type">Profile</label><select id="bt-type"><option value="btkeyboard">Bluetooth keyboard</option><option value="fire">Fire TV</option><option value="btkeyboard-nexus">Nexus keyboard</option><option value="ps3">PlayStation 3</option><option value="wii">Nintendo Wii</option></select>${field('Paired address','bt-address',device?.bdaddr||'','text','pattern="[0-9A-Fa-f:]{17}"')}<div class="toolbar"><button type="button" data-action="bt-pair">Start pairing</button><button type="button" data-action="bt-status">Check pairing</button><button type="button" data-action="bt-stop">Finish pairing</button></div><pre id="bt-result" hidden></pre></div>
+    <div id="ip-fields" ${device?.transport==='ip'?'':'hidden'}>${!device||device.transport==='ip'?ipFields(device):''}</div>
     <div class="toolbar"><button class="primary" type="submit">${device?'Save device':'Create device'}</button><button type="button" data-action="devices">Cancel</button>${device?'<button type="button" data-action="delete-device" class="danger">Delete device</button>':''}</div></form>
-    ${device?'<section class="section"><h2>Commands</h2><div class="toolbar">'+(device.transport==='bluetooth'?'<button data-action="bt-command">Add key command</button>':'<button data-action="import-profile">Import profile</button><button data-action="learn">Learn a command</button><button data-action="search-profile">Find profile</button>')+'<button data-action="layout">Assign buttons</button></div><div class="list">'+device.commands.map(c=>'<div class="list-row"><span>'+escape(c.name)+'</span><button data-device="'+escape(device.id)+'" data-command="'+escape(c.name)+'" title="Send '+escape(c.name)+'">'+icon('Play')+'</button></div>').join('')+'</div></section>':''}</div>`);
+    ${commands}</div>`);
   if(device){$('bt-type').value=device.type||'btkeyboard';if(device.transport==='ir')$('device-type').value=device.type||'Television';}
+  bindIpFields();
+  if(device?.transport==='ip'){
+    updateIpFields(true);
+    if(device.protocol==='denon')$('ip-connection-choice').value=String(device.port)==='23'?'23':'8080';
+    if(device.hasKey)$('ip-key').placeholder='Leave blank to keep the saved key';
+  }
   if(!device){
     const draft=state.draft;
     if(draft){$('device-name').value=draft.name;$('manufacturer').value=draft.manufacturer;$('model').value=draft.model;$('device-type').value=draft.type;}
     $('device-name').required=false;$('device-name').previousElementSibling.textContent='Name (optional)';
     $('device-form').querySelector('[type=submit]').textContent='Continue';
-    $('transport').onchange=()=>{const bt=$('transport').value==='bluetooth';$('ir-fields').hidden=bt;$('bt-fields').hidden=!bt;$('manufacturer').required=!bt;$('model').required=!bt;$('device-name').required=bt;$('device-form').querySelector('[type=submit]').textContent=bt?'Save Bluetooth device':'Continue';};
+    $('transport').onchange=()=>{
+      const transport=$('transport').value;
+      $('ir-fields').hidden=transport!=='ir';$('bt-fields').hidden=transport!=='bluetooth';$('ip-fields').hidden=transport!=='ip';
+      $('manufacturer').required=transport==='ir';$('model').required=transport==='ir';$('device-name').required=transport!=='ir';
+      $('device-name').previousElementSibling.textContent=transport==='ir'?'Name (optional)':'Name';
+      if(transport==='ip')updateIpFields();
+      $('device-form').querySelector('[type=submit]').textContent=transport==='ir'?'Continue':transport==='ip'?'Save network device':'Save Bluetooth device';
+    };
   }
-  if(device?.transport==='bluetooth'){$('manufacturer').required=false;$('model').required=false;}
+  if(device&&device.transport!=='ir'){$('manufacturer').required=false;$('model').required=false;}
   $('device-form').onsubmit=async event=>{
     event.preventDefault();await busy(event.submitter,'Saving...',async()=>{
       const transport=device?.transport||$('transport').value;
@@ -190,8 +255,9 @@ function renderDeviceEditor(device=null) {
         state.draft={...previous,name:$('device-name').value.trim()||`${manufacturer} ${model}`,manufacturer,model,type:$('device-type').value};
         renderProfileChoice();return;
       }
-      const result=await mutate('devices',{action:device?'update':'create',deviceId:device?.id||'',name:$('device-name').value,
-        transport,manufacturer:$('manufacturer').value,model:$('model').value,type:transport==='bluetooth'?$('bt-type').value:$('device-type').value,bdaddr:$('bt-address').value});
+      const result=await mutate('devices',transport==='ip'?ipDeviceBody(device)
+        :{action:device?'update':'create',deviceId:device?.id||'',transport,name:$('device-name').value,
+        manufacturer:$('manufacturer').value,model:$('model').value,type:transport==='bluetooth'?$('bt-type').value:$('device-type').value,bdaddr:$('bt-address').value});
       await loadDevices();const saved=state.devices.find(d=>d.id===(result.deviceId||device?.id))||state.devices.find(d=>d.name===$('device-name').value);
       if(saved){writeLocal('harmony-device',saved.id);renderDeviceEditor(saved);}else renderDevices();notice('Device saved.');
     });
@@ -345,7 +411,7 @@ function renderDeviceTest(device) {
   $('send-test').disabled=!select.value;select.onchange=()=>{sent='';response.hidden=true;$('send-test').disabled=!select.value;};
   $('send-test').onclick=event=>busy(event.currentTarget,'Sending...',async()=>{
     response.hidden=true;sent='';const command=select.value;select.disabled=true;
-    try{const op=await api('commands/send',{deviceId:device.id,command,transport:'ir',mode:'tap'});const result=await operation(op.id);
+    try{const op=await api('commands/send',{deviceId:device.id,command,transport:device.transport,mode:'tap'});const result=await operation(op.id);
       if(!response.isConnected)return;if(result.state!=='completed')throw Error('Command was cancelled.');
       sent=command;response.hidden=false;notice('Sent to the hub.');
     }finally{select.disabled=false;}
@@ -365,6 +431,29 @@ function renderLearn() {
   mount(`<div class="editor"><h2>Learn a command</h2><form id="learn-form">${field('Command name','learn-name','','text','required maxlength="96"')}<div class="toolbar"><button type="button" data-action="capture" class="primary">Capture signal</button></div><p id="capture-result">Waiting for a signal.</p><details><summary>Advanced</summary><label for="learn-mode">Format</label><select id="learn-mode"><option value="raw">Raw timing</option><option value="keycode">Harmony code</option><option value="nec">NEC</option></select>${field('Protocol','learn-protocol','2')}${field('Code','learn-code')}<label for="learn-raw">Captured data</label><textarea id="learn-raw"></textarea></details><div class="toolbar"><button id="save-learned" disabled>Save command</button><button type="button" data-action="devices">Cancel</button></div></form></div>`);
   $('learn-form').oninput=updateLearnSave;$('learn-mode').onchange=updateLearnSave;
   $('learn-form').onsubmit=async event=>{event.preventDefault();try{await mutate('commands/save',{deviceId:device.id,name:$('learn-name').value,mode:$('learn-mode').value,protocol:$('learn-protocol').value,nec:$('learn-mode').value==='nec'?$('learn-code').value:'',keycode:$('learn-mode').value==='keycode'?$('learn-code').value:'',raw:$('learn-raw').value});await loadDevices();state.editor=state.devices.find(d=>d.id===device.id);renderDeviceEditor(state.editor);notice('Command saved.');}catch(error){notice(error.message,true);}};
+}
+function renderIpCommand(oldName='') {
+  const device=state.editor,meta=ipProtocols[device.protocol]||{},multi=['http','tcp','udp'].includes(device.protocol);
+  const command=device.commands.find(c=>c.name===oldName)||{name:'',payload:''};
+  const payloadExtra=device.protocol==='roku'?'required maxlength="512" pattern="[^ ]*" title="A Roku payload cannot contain a space"':'required maxlength="512"';
+  mount(`<div class="editor"><h2>${oldName?'Edit command':'Add command'}</h2><p>${escape(ipProtocolLabel(device.protocol))} - ${escape(device.host)}.</p><form id="ip-command-form">${field('Command name','ip-command-name',command.name,'text','required maxlength="127" pattern=\'[^"\\\\]*\'')}${multi?'<label for="ip-command-payload">Payload</label><textarea id="ip-command-payload" required maxlength="512"></textarea>':field('Payload','ip-command-payload','','text',payloadExtra)}<p>${escape(meta.payload||meta.hint||'')}</p><div class="toolbar"><button class="primary">${oldName?'Save command':'Add command'}</button><button type="button" data-action="device-back">Cancel</button></div></form></div>`);
+  $('ip-command-payload').value=command.payload||'';
+  $('ip-command-form').onsubmit=async event=>{event.preventDefault();await busy(event.submitter,'Saving...',async()=>{
+    await mutate('commands/save',ipCommandsBody(device,{oldName,name:$('ip-command-name').value.trim(),payload:$('ip-command-payload').value}));
+    await loadDevices();renderDeviceEditor(state.devices.find(d=>d.id===device.id));notice('Command saved.');
+  });};
+}
+function renderIpStarters() {
+  const device=state.editor,set=ipStarters[device.protocol]||[],selected=new Set(set.map((c,i)=>i));
+  if(!set.length)return renderDeviceEditor(device);
+  mount(`<div class="editor"><h2>Add starter commands</h2><p>${escape(ipProtocolLabel(device.protocol))} - ${escape(device.host)}. Commands already saved on this device keep their payload.</p><form id="starter-form"><div class="command-selection">${set.map((c,i)=>`<label class="check-label"><input type="checkbox" name="starter" value="${i}" checked>${escape(c[0])} <small class="profile-source">${escape(c[1])}</small></label>`).join('')}</div><div class="toolbar setup-actions"><p id="starter-count" role="status"></p><button class="primary" id="accept-starters">Add selected commands</button><button type="button" data-action="device-back">Cancel</button></div></form></div>`);
+  const update=()=>{$('starter-count').textContent=`${selected.size} commands selected`;$('accept-starters').disabled=!selected.size;};
+  $('starter-form').onchange=event=>{event.target.checked?selected.add(+event.target.value):selected.delete(+event.target.value);update();};
+  update();
+  $('starter-form').onsubmit=async event=>{event.preventDefault();await busy(event.submitter,'Saving...',async()=>{
+    await mutate('commands/save',ipCommandsBody(device,{action:'import',commands:set.filter((c,i)=>selected.has(i)).map(([name,payload])=>({name,payload}))}));
+    await loadDevices();renderDeviceEditor(state.devices.find(d=>d.id===device.id));notice('Commands saved.');
+  });};
 }
 function renderBluetoothCommand() {
   const device=state.editor;
@@ -419,6 +508,7 @@ async function renderSettings() {
 async function loadDevices() {
   const inventory=await api('devices');state.devices=(inventory.devices||[]).map(d=>({...d,transport:'ir'}));
   const bluetooth=await api('bluetooth/devices');state.devices.push(...(bluetooth.devices||[]).map(d=>({...d,transport:'bluetooth'})));
+  const ip=await api('ip/devices');state.devices.push(...(ip.devices||[]).map(d=>({...d,transport:'ip'})));
 }
 function show(view) {
   if(state.draft&&!confirm('Discard this unsaved device setup?'))return;
@@ -474,6 +564,10 @@ document.addEventListener('click',async event=>{
     else if(action==='delete-device'){if(confirm('Delete this device from the hub?')){await mutate('devices',{action:'delete',deviceId:state.editor.id,transport:state.editor.transport});await loadDevices();show('devices');}}
     else if(action==='capture'){const result=await api('commands/learn',{});$('learn-raw').value=result.raw||'';$('learn-mode').value=result.mode||'raw';$('learn-protocol').value=result.protocolId||'2';$('learn-code').value=result.keycode||result.nec||'';$('capture-result').textContent=result.analysis||'Capture received. Verify the signal before saving.';updateLearnSave();}
     else if(action==='bt-command')renderBluetoothCommand();
+    else if(action==='ip-command')renderIpCommand();
+    else if(action==='edit-ip-command')renderIpCommand(button.dataset.name);
+    else if(action==='ip-starters')renderIpStarters();
+    else if(action==='delete-ip-command'){if(confirm('Delete this command from the hub?')){await mutate('commands/save',ipCommandsBody(state.editor,{action:'delete',name:button.dataset.name}));await loadDevices();renderDeviceEditor(state.devices.find(d=>d.id===state.editor.id));}}
     else if(action.startsWith('bt-')){const result=await api('bluetooth/pair',{action:{'bt-pair':'pairing_on','bt-status':'adapter_status','bt-stop':'pairing_off'}[action],type:$('bt-type').value,name:'Harmony Keyboard',bdaddr:$('bt-address').value});$('bt-result').hidden=false;$('bt-result').textContent=result.responseRaw||result.error||'Pairing request sent.';}
     else if(action==='new-activity')renderActivityEditor();
     else if(action==='edit-activity')renderActivityEditor(state.config.activities.find(a=>a.id===button.dataset.id));

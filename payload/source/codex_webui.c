@@ -63,6 +63,9 @@
 #ifndef BT_DEVICE_STORE
 #define BT_DEVICE_STORE "/data/codex/bt-devices.json"
 #endif
+#ifndef IP_DEVICE_STORE
+#define IP_DEVICE_STORE "/data/codex/ip-devices.json"
+#endif
 #ifndef CODEX_BIN_DIR
 #define CODEX_BIN_DIR "/data/codex/bin"
 #endif
@@ -715,7 +718,8 @@ static void backup_settings(void) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd),
         "mkdir -p " RESOURCE_BACKUP_DIR "; d=" RESOURCE_BACKUP_DIR "/settings_$(date +%%Y%%m%%d_%%H%%M%%S); "
-        "mkdir -p \"$d\"; cp " MQTT_CONFIG " " WPA_CONFIG " " CLOUD_BLOCKER_CONFIG " " BT_DEVICE_STORE " \"$d\" 2>/dev/null");
+        "mkdir -p \"$d\"; cp " MQTT_CONFIG " " WPA_CONFIG " " CLOUD_BLOCKER_CONFIG " " BT_DEVICE_STORE " " IP_DEVICE_STORE " \"$d\" 2>/dev/null; "
+        "chmod 600 \"$d\"/ip-devices.json 2>/dev/null");
     system(cmd);
 }
 
@@ -2420,6 +2424,7 @@ static void free_request(struct request *req) {
     req->body_len = 0;
 }
 
+#include "ip_control.h"
 #include "local_api.h"
 
 static int read_request(int fd, struct request *req) {

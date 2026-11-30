@@ -44,6 +44,7 @@ A normal reboot activates the new service and listener restrictions.
 
 - **Remote:** last-used device or activity, supported buttons and searchable extra commands.
 - **Devices:** add IR profiles, import files, learn commands or pair a supported Bluetooth profile.
+- **Network devices:** from the Devices page, control Denon/Marantz, Onkyo/Integra/Pioneer, Roku, Sony Bravia, Wake-on-LAN or plain HTTP/TCP/UDP targets on your local network. Hue bridges on current firmware need HTTPS and are not supported.
 - **Activities:** choose power/input actions, delays and remote button assignments.
 - **Settings:** approve controllers, export backups, change Wi-Fi and configure optional MQTT/Home Assistant.
 

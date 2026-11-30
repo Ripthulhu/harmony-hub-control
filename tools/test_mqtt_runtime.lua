@@ -84,12 +84,13 @@ assert(coroutine.resume(worker))
 assert(broadcasts == 3 and not files[flag])
 io.open, os.rename, os.remove = oldOpen, oldRename, oldRemove
 
-local payloads, topics = {}, {}
+local payloads, topics, presses = {}, {}, {}
 package.loaded["tasks.harmonywebservices.core.session"].getAccount = function() return {} end
 sys.getNetworkAttribute = function() return "192.0.2.1" end
 sys.getFirmwareVersion = function() return "test" end
 package.loaded.json.encode = function(payload)
   if payload.unique_id then payloads[payload.unique_id] = payload end
+  if payload.deviceId then presses[#presses + 1] = payload end
   return "{}"
 end
 upvalue(connection, "publishDiscovery")({send = function(_, packet)
@@ -116,6 +117,21 @@ for id, expected in pairs(sensors) do
   end
   assert(found)
 end
+local function hexcode(s) return (tostring(s):gsub(".", function(c) return string.format("%02x", c:byte()) end)) end
+payloads, topics, presses = {}, {}, {}
+upvalue(connection, "publishDiscovery")({send = function(_, packet) return #packet end},
+  {haDiscovery=true, clientId="test", baseTopic="hub", discoveryPrefix="ha", name="Hub"},
+  {devices={
+    {id="12", name="TV", manufacturer="LG", model="C5", commands={{name="VolumeUp"}}},
+    {id="ip_1700000000_7", name="Receiver", transport="ip", protocol="denon", host="192.0.2.50", commands={{name="Power Off"}}}}})
+local ir = payloads["test_device_" .. hexcode("12") .. "_" .. hexcode("VolumeUp")]
+local network = payloads["test_device_" .. hexcode("ip_1700000000_7") .. "_" .. hexcode("Power Off")]
+assert(ir and network)
+assert(ir.device.manufacturer == "LG" and ir.device.model == "C5")
+assert(network.device.manufacturer == "Denon" and network.device.model == "192.0.2.50")
+local sent = {}
+for _, press in ipairs(presses) do sent[press.deviceId] = press end
+assert(sent["12"] and sent["12"].transport == nil and sent["ip_1700000000_7"].transport == "ip")
 print("MQTT disconnect, independent resource reload, and discovery checks passed")
 
 -- Sequence switching skips shared-device power toggles but still sends inputs.

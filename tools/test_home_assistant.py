@@ -34,12 +34,15 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                     schema(json.loads(raw))
                     count += 1
             await hass.async_stop()
-        self.assertEqual(count, 10)
+        self.assertEqual(count, 12)
 
     async def asyncSetUp(self):
         self.calls, self.sent, self.heartbeats, self.cancels = [], 0, 0, 0
         self.role, self.op_state = "pending", "completed"
         self.delay = 0
+        self.ip_supported = True
+        self.ip_devices = [{"id": "ip_1700000000_7", "name": "Receiver", "protocol": "denon", "host": "192.0.2.50",
+                            "port": 23, "mac": "", "hasKey": False, "commands": [{"name": "Power Off"}]}]
         app = web.Application()
         app.router.add_route("*", "/api/v1/{tail:.*}", self.handle)
         self.runner = web.AppRunner(app)
@@ -75,6 +78,10 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"role": self.role, "csrf": "csrf"})
         if path == "devices":
             return web.json_response({"deviceCount": 1, "devices": [{"id": "12", "name": "TV", "commands": [{"name": "VolumeUp"}]}]})
+        if path == "ip/devices":
+            if not self.ip_supported:
+                return web.json_response({"error": "Unknown local API endpoint."}, status=404)
+            return web.json_response({"devices": self.ip_devices})
         if path == "configuration":
             return web.json_response({"activities": [{"id": "watch", "name": "Watch TV"}]})
         if path == "activities/state":
@@ -144,6 +151,28 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                 await self.api.request(path)
         self.assertEqual(self.sent, 0)
 
+    async def test_snapshot_merges_network_devices(self):
+        await self.pair()
+        data = await self.api.snapshot()
+        transports = {d["id"]: d["transport"] for d in data["inventory"]["devices"]}
+        self.assertEqual(transports, {"12": "ir", "ip_1700000000_7": "ip"})
+        self.assertEqual(data["inventory"]["deviceCount"], 1)
+
+    async def test_missing_ip_endpoint_keeps_ir_inventory(self):
+        await self.pair()
+        self.ip_supported = False
+        data = await self.api.snapshot()
+        self.assertEqual([(d["id"], d["transport"]) for d in data["inventory"]["devices"]], [("12", "ir")])
+
+    async def test_network_tap_and_hold_limit(self):
+        await self.pair()
+        await self.api.send("ip_1700000000_7", "Power Off", 0, "ip")
+        bodies = [body for path, body in self.calls if path == "commands/send"]
+        self.assertEqual(bodies, [{"deviceId": "ip_1700000000_7", "command": "Power Off", "transport": "ip", "mode": "tap"}])
+        with self.assertRaisesRegex(HomeAssistantError, "Network devices do not support hold"):
+            await self.api.send("ip_1700000000_7", "Power Off", 0.5, "ip")
+        self.assertEqual(self.sent, 1)  # The rejected hold never reached the hub.
+
     async def test_real_ha_entities(self):
         await self.pair()
         with tempfile.TemporaryDirectory() as directory:
@@ -161,6 +190,35 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
                     await remote.async_send_command(["VolumeUp"], **kwargs)
             with self.assertRaises(HomeAssistantError):
                 await remote.async_turn_on()
+            await coordinator.async_shutdown()
+            await hass.async_stop()
+
+    async def test_real_ha_network_device(self):
+        await self.pair()
+        with tempfile.TemporaryDirectory() as directory:
+            hass = HomeAssistant(directory)
+            entry = SimpleNamespace(entry_id="test", data={"host": "127.0.0.1", "hub_id": "192.168.50.139"})
+            coordinator = HarmonyCoordinator(hass, None, self.api)
+            coordinator.async_set_updated_data(await self.api.snapshot())
+            remote = HarmonyOwnerRemote(coordinator, entry)
+            self.assertEqual(remote.resolve("Power Off", "Receiver"), ("ip_1700000000_7", "Power Off", "ip"))
+            await remote.async_send_command(["Power Off"], device="Receiver")
+            bodies = [body for path, body in self.calls if path == "commands/send"]
+            self.assertEqual(bodies, [{"deviceId": "ip_1700000000_7", "command": "Power Off", "transport": "ip", "mode": "tap"}])
+            with self.assertRaisesRegex(HomeAssistantError, "Network devices do not support hold"):
+                await remote.async_send_command(["Power Off"], device="Receiver", hold_secs=0.5)
+            self.assertEqual(self.sent, 1)
+            with self.assertRaisesRegex(HomeAssistantError, "Network devices do not support hold"):
+                await remote.async_send_command(["VolumeUp", "Receiver:Power Off"], hold_secs=0.5)
+            self.assertEqual(self.sent, 1)  # The IR tap in the same list is withheld.
+            network = [d for d in remote.extra_state_attributes["devices"] if d["id"] == "ip_1700000000_7"]
+            self.assertEqual(network[0]["transport"], "ip")
+            self.ip_devices[0]["name"] = "TV"
+            self.ip_devices[0]["commands"].append({"name": "VolumeUp"})
+            coordinator.async_set_updated_data(await self.api.snapshot())
+            with self.assertRaisesRegex(HomeAssistantError, "unambiguous"):
+                remote.resolve("VolumeUp", "TV")
+            self.assertEqual(remote.resolve("VolumeUp", "12")[2], "ir")
             await coordinator.async_shutdown()
             await hass.async_stop()
 

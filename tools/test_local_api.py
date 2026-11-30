@@ -9,6 +9,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import fcntl
 
@@ -137,6 +138,321 @@ def check_resources(request, cookie, csrf, resources):
     print("Stock resources: exact IDs, JSON formatting/escapes, preserved fields, CRUD/import, malformed files and storage limits passed")
 
 
+def check_ip(request, cookie, csrf, resources):
+    """Local listeners record the exact bytes each IP protocol puts on the wire."""
+    store = resources / "ip-devices.json"
+    sockets = []
+
+    def tcp(reply=b"", port=0):
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(1)
+        chunks = []
+        def serve():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            try:
+                conn.settimeout(3)
+                if reply: conn.sendall(reply)
+                while True:
+                    data = conn.recv(8192)
+                    if not data: break
+                    chunks.append(data)
+            except OSError:
+                pass
+            finally:
+                conn.close(); listener.close()
+        threading.Thread(target=serve, daemon=True).start()
+        return listener.getsockname()[1], chunks
+
+    def udp():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        packets = []
+        def serve():
+            sock.settimeout(5)
+            try:
+                while True: packets.append(sock.recvfrom(2048)[0])
+            except OSError:
+                pass
+        threading.Thread(target=serve, daemon=True).start()
+        sockets.append(sock)
+        return sock.getsockname()[1], packets
+
+    def stalled(parts, gap):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        def serve():
+            try:
+                conn, _ = listener.accept()
+                for part in parts:
+                    time.sleep(gap)
+                    conn.sendall(part)
+                time.sleep(4)
+                conn.close()
+            except OSError:
+                pass
+        threading.Thread(target=serve, daemon=True).start()
+        sockets.append(listener)
+        return listener.getsockname()[1]
+
+    def heard(chunks, expected):
+        deadline, data = time.time() + 4, b""
+        while time.time() < deadline:
+            data = b"".join(chunks)
+            if data == expected: return data
+            time.sleep(.05)
+        raise AssertionError(f"listener heard {data!r}, expected {expected!r}")
+
+    def transcript(chunks, parts):
+        deadline = time.time() + 4
+        while True:
+            text = b"".join(chunks).decode("utf-8", "replace")
+            if all(part in text for part in parts): return text
+            if time.time() > deadline: raise AssertionError(f"listener heard {text!r}")
+            time.sleep(.05)
+
+    def datagram(packets, expected, times=1):
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            if packets.count(expected) >= times: return expected
+            time.sleep(.05)
+        raise AssertionError(f"udp listener heard {packets!r}")
+
+    def revision():
+        return request("configuration", cookie=cookie)[1]["revision"]
+
+    def mutate(path, **body):
+        return request(path, dict(body, revision=revision()), cookie, csrf)
+
+    def create(**device):
+        status, reply, _ = mutate("devices", action="create", transport="ip", **device)
+        assert status == 200, reply
+        return reply["deviceId"]
+
+    def save(device_id, name, payload, **extra):
+        status, reply = mutate("commands/save", transport="ip", deviceId=device_id, name=name, payload=payload, **extra)[:2]
+        assert status == 200, reply
+
+    def sent(device_id, command, **extra):
+        status, op, _ = request("commands/send", dict(deviceId=device_id, command=command, transport="ip", **extra), cookie, csrf)
+        assert status == 202, op
+        started = time.time()
+        for _ in range(120):
+            result = request("operations?id=" + op["id"], cookie=cookie)[1]
+            if result["state"] in ("completed", "failed"):
+                assert time.time() - started < 4, "an ip command must not block the worker"
+                return result
+            time.sleep(.05)
+        raise AssertionError("ip operation did not finish")
+
+    def listed(who):
+        return request("ip/devices", cookie=who)[1]
+
+    def entry(who, device_id):
+        found = [item for item in listed(who)["devices"] if item["id"] == device_id]
+        assert len(found) == 1, listed(who)
+        return found[0]
+
+    # Two devices created back to back get distinct ids that safe_bt_store_id still accepts.
+    pair = [create(name="Alpha", protocol="denon", host="127.0.0.1"), create(name="Beta", protocol="denon", host="127.0.0.1")]
+    assert (store.stat().st_mode & 0o777) == 0o600, oct(store.stat().st_mode)
+    assert len(set(pair)) == 2, pair
+    assert all(0 < len(item) <= 36 for item in pair), pair
+    for device_id in pair:
+        assert mutate("devices", action="delete", transport="ip", deviceId=device_id)[0] == 200
+
+    # Denon uses telnet on port 23 and the iPhone form on every other port.
+    telnet, telnet_bytes = tcp(port=23)
+    receiver = create(name="Receiver", protocol="denon", host="127.0.0.1")
+    assert entry(cookie, receiver)["port"] == 23 and entry(cookie, receiver)["host"] == "127.0.0.1"
+    save(receiver, "Power on", "PWON")
+    assert sent(receiver, "Power on")["state"] == "completed"
+    assert heard(telnet_bytes, b"PWON\r")
+
+    port, wire = tcp(reply=b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    streamer = create(name="Streamer", protocol="denon", host="127.0.0.1", port=port)
+    save(streamer, "Zone", "PW 10 ZONE")
+    assert sent(streamer, "Zone")["state"] == "completed"
+    transcript(wire, ["GET /goform/formiPhoneAppDirect.xml?PW%2010%20ZONE HTTP/1.1", f"Host: 127.0.0.1:{port}", "Connection: close"])
+
+    port, wire = tcp()
+    amplifier = create(name="Amplifier", protocol="onkyo", host="127.0.0.1", port=port)
+    save(amplifier, "Volume up", "MVL20")
+    assert sent(amplifier, "Volume up")["state"] == "completed"
+    heard(wire, b"ISCP" + struct.pack(">II", 16, 8) + b"\x01\x00\x00\x00" + b"!1MVL20\r")
+
+    port, wire = tcp(reply=b"HTTP/1.1 204 No Content\r\n\r\n")
+    player = create(name="Player", protocol="roku", host="127.0.0.1", port=port)
+    save(player, "Home", "keypress/Home")
+    assert sent(player, "Home")["state"] == "completed"
+    transcript(wire, ["POST /keypress/Home HTTP/1.1", f"Host: 127.0.0.1:{port}", "Content-Length: 0", "Connection: close"])
+
+    port, wire = tcp(reply=b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    television = create(name="Television", protocol="bravia", host="127.0.0.1", port=port, key="test-psk")
+    save(television, "Power", "AAAAAgAAAAE=")
+    assert sent(television, "Power")["state"] == "completed"
+    head, _, body = transcript(wire, ["POST /sony/IRCC HTTP/1.1", 'SOAPACTION: "urn:schemas-sony-com:service:IRCC:1#X_SendIRCC"',
+                                      "X-Auth-PSK: test-psk", "<IRCCCode>AAAAAgAAAAE=</IRCCCode>"]).partition("\r\n\r\n")
+    assert "Content-Type: text/xml; charset=UTF-8" in head and f"Content-Length: {len(body)}" in head
+
+    port, packets = udp()
+    nas = create(name="NAS", protocol="wol", host="127.0.0.1", port=port, mac="AA:BB:CC:DD:EE:FF")
+    save(nas, "Wake", "")
+    assert sent(nas, "Wake")["state"] == "completed"
+    magic = b"\xff" * 6 + bytes.fromhex("aabbccddeeff") * 16
+    datagram(packets, magic, 3)
+    assert all(len(packet) == 102 for packet in packets[:3]), packets
+    assert create(name="Laptop", protocol="wol", host="127.0.0.1", port=port, mac="aa-bb-cc-dd-ee-ff")
+
+    port, wire = tcp(reply=b"HTTP/1.1 204 No Content\r\n\r\n")
+    lamp = create(name="Lamp", protocol="http", host="127.0.0.1", port=port)
+    save(lamp, "Set", 'PUT /light\n{"on": true}')
+    assert sent(lamp, "Set")["state"] == "completed"
+    head, _, body = transcript(wire, ["PUT /light HTTP/1.1", "Content-Type: application/json"]).partition("\r\n\r\n")
+    assert head.startswith("PUT /light HTTP/1.1") and body == '{"on": true}'
+
+    port, wire = tcp()
+    projector = create(name="Projector", protocol="tcp", host="127.0.0.1", port=port)
+    save(projector, "Ping", "POW\\x01\\r\\n")
+    assert sent(projector, "Ping")["state"] == "completed"
+    heard(wire, b"POW\x01\r\n")
+
+    port, packets = udp()
+    speaker = create(name="Speaker", protocol="udp", host="127.0.0.1", port=port)
+    save(speaker, "Pulse", "\\x02\\x03\\x04")
+    assert sent(speaker, "Pulse")["state"] == "completed"
+    datagram(packets, b"\x02\x03\x04")
+
+    # A refused port and a bad status fail the operation instead of hanging it.
+    unused = socket.socket()
+    unused.bind(("127.0.0.1", 0))
+    dead_port = unused.getsockname()[1]
+    unused.close()
+    dark = create(name="Dark", protocol="tcp", host="127.0.0.1", port=dead_port)
+    save(dark, "Missing", "PWON")
+    result = sent(dark, "Missing")
+    assert result["state"] == "failed" and "Connect" in result["result"]["error"], result
+    port, _ = tcp(reply=b"HTTP/1.1 500 Internal Server Error\r\n\r\n")
+    broken = create(name="Broken", protocol="roku", host="127.0.0.1", port=port)
+    save(broken, "Home", "keypress/Home")
+    result = sent(broken, "Home")
+    assert result["state"] == "failed" and "HTTP status 500" in result["result"]["error"], result
+
+    # Only private IPv4 literals, real ports, sane payloads and a full MAC are accepted.
+    for bad in [{"protocol": "denon", "host": "8.8.8.8"}, {"protocol": "denon", "host": "0.0.0.0"},
+                {"protocol": "denon", "host": "receiver.example"}, {"protocol": "carrier", "host": "127.0.0.1"},
+                {"protocol": "tcp", "host": "127.0.0.1"}, {"protocol": "tcp", "host": "127.0.0.1", "port": 70000},
+                {"protocol": "wol", "host": "127.0.0.1"}, {"protocol": "wol", "host": "127.0.0.1", "mac": "aa:bb:cc:dd:ee"},
+                {"protocol": "denon", "host": "172.32.0.1"},
+                {"protocol": "roku", "host": "127.0.0.1", "key": "k" * 129}]:
+        assert mutate("devices", action="create", transport="ip", name="Rejected", **bad)[0] == 400, bad
+    for address in ["10.0.0.1", "172.16.0.1", "192.168.1.10", "169.254.1.1"]:
+        lan = create(name="LAN " + address, protocol="tcp", host=address, port=4242)
+        assert entry(cookie, lan)["host"] == address
+        assert mutate("devices", action="delete", transport="ip", deviceId=lan)[0] == 200
+    assert mutate("commands/save", transport="ip", deviceId=receiver, name="N" * 128, payload="PWON")[0] == 400
+    assert mutate("commands/save", transport="ip", deviceId=receiver, name="N" * 127, payload="PWON")[0] == 200
+    assert mutate("commands/save", transport="ip", deviceId=receiver, action="delete", name="N" * 127)[0] == 200
+    stub = create(name="Stub", protocol="tcp", host="127.0.0.1", port=4242)
+    save(stub, "Cut", "PW\\x")
+    result = sent(stub, "Cut")
+    assert result["state"] == "failed" and "escape" in result["result"]["error"], result
+    assert mutate("commands/save", transport="ip", deviceId=receiver, name="Huge", payload="P" * 513)[0] == 400
+    assert mutate("commands/save", transport="ip", deviceId=receiver, name="Control", payload="PW\x01ON")[0] == 400
+    assert mutate("commands/save", transport="ip", deviceId=receiver, name="Folded", payload="PWON\r\nPWON")[0] == 400
+    assert mutate("commands/save", transport="ip", deviceId=player, name="Spaced", payload="keypress home")[0] == 400
+    assert mutate("commands/save", transport="ip", deviceId=receiver, name="Power on", payload="PWGOOD")[0] == 400
+    assert request("commands/send", {"deviceId": lamp, "command": "Set", "transport": "ip", "mode": "hold"}, cookie, csrf)[0] == 400
+    assert request("commands/send", {"deviceId": lamp, "command": "Set", "transport": "zigbee"}, cookie, csrf)[0] == 400
+
+    # A server that dribbles its status line cannot stretch the operation past its budget.
+    idle = create(name="Idle", protocol="roku", host="127.0.0.1", port=stalled([b"H", b"T", b"T", b"P"], 2.0))
+    save(idle, "Home", "keypress/Home")
+    started = time.time()
+    result = sent(idle, "Home")
+    assert result["state"] == "failed" and "HTTP status 0" in result["result"]["error"], result
+    assert time.time() - started < 4, f"a dribbling server stalled the worker {time.time() - started:.1f}s"
+
+    # The worker does not take the IR lock, so a busy remote cannot stall an ip command.
+    port, wire = tcp()
+    remote = create(name="Remote", protocol="tcp", host="127.0.0.1", port=port)
+    save(remote, "Ping", "PING")
+    with (resources.parent / "ir.lock").open("w") as busy:
+        fcntl.flock(busy, fcntl.LOCK_EX)
+        assert sent(remote, "Ping")["state"] == "completed"
+    heard(wire, b"PING")
+
+    # Commands rename, delete and import as one unit.
+    assert mutate("commands/save", transport="ip", deviceId=receiver, oldName="Power on", name="Standby", payload="PWSTBY")[0] == 200
+    assert [c["name"] for c in entry(cookie, receiver)["commands"]] == ["Standby"]
+    assert mutate("commands/save", transport="ip", deviceId=receiver, action="delete", name="Standby")[0] == 200
+    assert entry(cookie, receiver)["commands"] == []
+    assert mutate("commands/save", transport="ip", deviceId=receiver, action="import",
+                  commands=[{"name": "Power on", "payload": "PWON"}, {"name": "Volume up", "payload": "MV20"}])[0] == 200
+    assert [c["name"] for c in entry(cookie, receiver)["commands"]] == ["Power on", "Volume up"]
+    imported = json.loads(store.read_text())
+    assert mutate("commands/save", transport="ip", deviceId=receiver, action="import",
+                  commands=[{"name": "Extra", "payload": "PWX"}, {"name": "Empty", "payload": ""}])[0] == 400
+    assert json.loads(store.read_text()) == imported
+
+    # The PSK and the command payloads stay away from control-only browsers.
+    assert all("key" not in item for item in listed(cookie)["devices"])
+    assert "test-psk" not in json.dumps(listed(cookie))
+    assert entry(cookie, television)["hasKey"] is True
+    assert entry(cookie, lamp)["commands"][0]["payload"] == 'PUT /light\n{"on": true}'
+    status, pending, viewer = request("controllers/request", {"name": "IP viewer"})
+    assert status == 200
+    assert request("controllers", {"id": pending["id"], "action": "approve"}, cookie, csrf)[0] == 200
+    assert all("key" not in item for item in listed(viewer)["devices"])
+    assert "test-psk" not in json.dumps(listed(viewer))
+    assert '"payload"' not in json.dumps(listed(viewer))
+    assert entry(viewer, lamp)["commands"][0] == {"name": "Set"}
+    assert request("devices", dict(revision=revision(), action="create", transport="ip", name="Intruder",
+                                   protocol="denon", host="127.0.0.1"), viewer, pending["csrf"])[0] == 403
+    assert request("controllers", {"id": pending["id"], "action": "revoke"}, cookie, csrf)[0] == 200
+
+    # An update with an empty key keeps the stored PSK on the wire.
+    port, wire = tcp(reply=b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    assert mutate("devices", action="update", transport="ip", deviceId=television, name="Sony TV",
+                  protocol="bravia", host="127.0.0.1", port=port, key="")[0] == 200
+    assert entry(cookie, television)["hasKey"] is True
+    assert sent(television, "Power")["state"] == "completed"
+    transcript(wire, ["X-Auth-PSK: test-psk", "<IRCCCode>AAAAAgAAAAE=</IRCCCode>"])
+
+    # Activity steps may name the ip transport, and nothing else new.
+    configuration = request("configuration", cookie=cookie)[1]
+    configuration["activities"] = [{"id": "movie", "name": "Movie", "steps":
+        [{"kind": "command", "transport": "ip", "deviceId": lamp, "command": "Set", "delayMs": 0}], "exitSteps": []}]
+    assert request("configuration", {"revision": revision(), "configuration": configuration}, cookie, csrf)[0] == 200
+    configuration["activities"][0]["steps"][0]["transport"] = "serial"
+    assert request("configuration", {"revision": revision(), "configuration": configuration}, cookie, csrf)[0] == 400
+
+    # Backups carry the ip store, and a backup written before IP control restores as an empty inventory.
+    backup = request("backups/portable", cookie=cookie)[1]
+    assert len(backup["resources"]["ip-devices.json"]["devices"]) >= 8
+    assert '"key"' not in json.dumps(backup["resources"]["ip-devices.json"]), backup["resources"]["ip-devices.json"]
+    full = request("backups/full", cookie=cookie)[1]
+    assert "test-psk" in json.dumps(full["resources"]["ip-devices.json"])
+    assert request("backups/restore", {"revision": revision(), "backup": backup}, cookie, csrf)[0] == 200
+    assert len(listed(cookie)["devices"]) == len(backup["resources"]["ip-devices.json"]["devices"])
+    for legacy in ["absent", "empty"]:
+        restored = dict(backup, resources=dict(backup["resources"]))
+        if legacy == "absent": del restored["resources"]["ip-devices.json"]
+        else: restored["resources"]["ip-devices.json"] = {}
+        assert request("backups/restore", {"revision": revision(), "backup": restored}, cookie, csrf)[0] == 200, legacy
+        assert listed(cookie)["devices"] == []
+        assert json.loads(store.read_text())["devices"] == []
+    for sock in sockets:
+        sock.close()
+    print("IP control: eight protocols on the wire, private-range limits, owner-only payloads, imports and legacy backups passed")
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix="harmony-local-") as directory:
         base = Path(directory)
@@ -156,6 +472,7 @@ def run():
                 "DEVICE_LIST": resources / "DeviceList.json", "FUNCTION_LIST": resources / "FunctionList.json",
                 "PROTOCOL_LIST": resources / "ProtocolList.json", "ACTIVITY_LIST": resources / "ActivityList.json",
                 "MAP_LIST": resources / "MapList.json", "BT_DEVICE_STORE": resources / "bt-devices.json",
+                "IP_DEVICE_STORE": resources / "ip-devices.json",
                 "MQTT_CONFIG": base / "mqtt.json", "WPA_CONFIG": base / "wifi.conf", "HUB_ID_FILE": base / "hub_id",
                 "RESOURCE_RELOAD_FLAG": base / "reload", "CODEX_BIN_DIR": base / "absent-helpers",
                 "IR_SEND_LOCK": base / "ir.lock",
@@ -164,7 +481,8 @@ def run():
                 "LOCAL_INIT_FILE": base / "init.sh", "LOCAL_MAINTENANCE_FILE": base / "maintenance.sh"}
         source = ROOT / "payload/source"
         binary = base / "webui"
-        subprocess.run([os.environ.get("CC", "gcc"), "-Os", "-DCJSON_NESTING_LIMIT=32", "-DLOCAL_TEST_NO_REBOOT=1"] +
+        subprocess.run([os.environ.get("CC", "gcc"), "-Os", "-DCJSON_NESTING_LIMIT=32", "-DLOCAL_TEST_NO_REBOOT=1",
+                        "-DIP_CONTROL_ALLOW_LOOPBACK=1"] +
                        [f'-D{k}="{v}"' for k, v in defs.items()] +
                        [str(source / p) for p in ("codex_webui.c", "vendor/cJSON.c", "vendor/monocypher.c", "vendor/monocypher-ed25519.c")] +
                        ["-o", str(binary)], check=True)
@@ -369,7 +687,7 @@ def run():
                 assert b"413 Payload Too Large" in sock.recv(4096)
             # Simulate a crash after native files changed but before transaction commit.
             journal = local / "transaction"
-            for i, path in enumerate([local / "config.json", resources / "DeviceList.json", resources / "FunctionList.json", resources / "ProtocolList.json", resources / "bt-devices.json", resources / "ActivityList.json", resources / "MapList.json"]):
+            for i, path in enumerate([local / "config.json", resources / "DeviceList.json", resources / "FunctionList.json", resources / "ProtocolList.json", resources / "bt-devices.json", resources / "ActivityList.json", resources / "MapList.json", resources / "ip-devices.json"]):
                 if path.exists(): (journal / str(i)).write_bytes(path.read_bytes())
                 else: (journal / (str(i) + ".absent")).write_text("")
             (journal / "pending").write_text("1")
@@ -378,6 +696,7 @@ def run():
             assert json.loads((resources / "DeviceList.json").read_text()) == fixtures["DeviceList"]
             assert not (journal / "pending").exists()
             check_resources(request, cookie, csrf, resources)
+            check_ip(request, cookie, csrf, resources)
             print("Local API: pairing, approval/revocation, ownership, origin/CSRF, revisions, backups, cancellation, signature/framing validation and crash recovery passed")
         finally:
             for process in (coordinator, server):

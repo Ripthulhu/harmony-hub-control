@@ -214,12 +214,18 @@ local function discovery(cfg, inventory)
   local common = {power=true, powertoggle=true, poweron=true, poweroff=true, volumeup=true, volumedown=true,
     volup=true, voldown=true, mute=true, input=true, play=true, pause=true, stop=true, up=true, down=true,
     left=true, right=true, ok=true, select=true, home=true, back=true}
+  local networkNames = {denon = "Denon", onkyo = "Onkyo", roku = "Roku", bravia = "Sony",
+    wol = "Wake-on-LAN", http = "HTTP", tcp = "TCP", udp = "UDP"}
   for _, d in ipairs(inventory.devices or {}) do
+    local network = d.transport == "ip"
     local id = ident .. "_device_" .. hex(d.id)
-    local device = {identifiers = {id}, name = d.name, manufacturer = d.manufacturer, model = d.model, via_device = ident}
+    local device = {identifiers = {id}, name = d.name, manufacturer = network and (networkNames[d.protocol] or "Network") or d.manufacturer,
+      model = network and d.host or d.model, via_device = ident}
     for _, c in ipairs(d.commands or {}) do
+      local press = network and json.encode({deviceId = d.id, command = c.name, transport = "ip"})
+        or json.encode({deviceId = d.id, command = c.name})
       add("button", id .. "_" .. hex(c.name), {name = c.name, icon = "mdi:remote",
-        command_topic = cfg.baseTopic .. "/command", payload_press = json.encode({deviceId = d.id, command = c.name}),
+        command_topic = cfg.baseTopic .. "/command", payload_press = press,
         enabled_by_default = common[c.name:lower():gsub("[^%w]", "")] == true}, device)
     end
   end
@@ -287,6 +293,15 @@ local function publishOperations(sock, cfg)
     end
   end
 end
+-- Network devices are optional: a missing or broken ip store must not stop IR discovery.
+local function mergeIp(inventory, found)
+  if type(found) ~= "table" or type(found.devices) ~= "table" then return inventory end
+  inventory.devices = inventory.devices or {}
+  for _, d in ipairs(found.devices) do
+    d.transport = "ip"; inventory.devices[#inventory.devices + 1] = d
+  end
+  return inventory
+end
 local function runConnection(sock, cfg)
   packetId = packetId % 65535 + 1
   local topics = {cfg.baseTopic .. "/command", cfg.baseTopic .. "/activity/set", cfg.baseTopic .. "/hbus", cfg.discoveryPrefix .. "/status"}
@@ -327,6 +342,7 @@ local function runConnection(sock, cfg)
       if read(CONFIG) ~= cfg.raw then return true end
       local inventory, why = localcore.request("/api/v1/devices")
       if inventory then
+        mergeIp(inventory, localcore.request("/api/v1/ip/devices"))
         local nextTopics = publishDiscovery(sock, cfg, inventory, previous, force, owner)
         if not nextTopics then return nil, writeError end
         local changed = false
